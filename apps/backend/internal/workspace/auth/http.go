@@ -17,6 +17,7 @@ const (
 	OAuthCookieTTL        = 10 * time.Minute
 	ProductionEnvironment = "production"
 	MaxAuthJSONBodyBytes  = 1 << 20
+	expectedUserHeader    = "X-DualLane-Expected-User"
 )
 
 // HTTPHandler owns only the authentication transport boundary. Workspace
@@ -243,6 +244,18 @@ func (h *HTTPHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	secure := RequestIsSecure(r, h != nil && h.TrustProxy)
 	if h != nil && h.workspaceEnabled() && h.Service != nil {
 		if cookie, err := r.Cookie(SessionCookieName); err == nil {
+			if len(r.Header.Values(expectedUserHeader)) > 0 {
+				// Logout revokes the cookie session even if a second credential is present.
+				actor, resolveErr := h.Service.ResolveActor(r.Context(), cookie.Value)
+				if resolveErr != nil {
+					writeError(w, resolveErr)
+					return
+				}
+				if !matchesExpectedUser(r, actor) {
+					writeError(w, requiredError())
+					return
+				}
+			}
 			if _, revokeErr := h.Service.RevokeSession(r.Context(), cookie.Value); revokeErr != nil {
 				writeError(w, revokeErr)
 				return
@@ -328,7 +341,32 @@ func decodeAuthJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	return nil
 }
 
+// A tab can outlive the browser cookie it started with. This optional check
+// may reject an authenticated request, but never selects or grants an identity.
+func matchesExpectedUser(r *http.Request, actor *Actor) bool {
+	values := r.Header.Values(expectedUserHeader)
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 || actor == nil {
+		return false
+	}
+	expected, err := url.PathUnescape(values[0])
+	return err == nil && expected != "" && expected == actor.ID
+}
+
 func (h *HTTPHandler) ResolveActor(ctx context.Context, r *http.Request) (*Actor, error) {
+	actor, err := h.resolveCredentials(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesExpectedUser(r, actor) {
+		return nil, requiredError()
+	}
+	return actor, nil
+}
+
+func (h *HTTPHandler) resolveCredentials(ctx context.Context, r *http.Request) (*Actor, error) {
 	if h == nil || h.Service == nil {
 		return nil, requiredError()
 	}

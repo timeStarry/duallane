@@ -886,40 +886,11 @@ CROSS JOIN LATERAL (` + TimelineUnreadSQL + `) unread
 `
 
 func visibleConversationForActor(ctx context.Context, q botaccess.Queryer, spaceID, actorID string, record ConversationRecord) (bool, error) {
-	return PassesBotConversationPolicy(ctx, q, spaceID, actorID, record.ID, record.Type)
-}
-
-// PassesBotConversationPolicy checks the extra restriction on a direct Bot
-// conversation. The caller must first verify the actor's space and membership.
-func PassesBotConversationPolicy(ctx context.Context, q botaccess.Queryer, spaceID, actorID, conversationID, conversationType string) (bool, error) {
-	if conversationType != string(ConversationTypeDirect) {
-		return true, nil
-	}
-	var botUserID string
-	err := q.QueryRow(ctx, `
-		SELECT b.bot_user_id
-		FROM conversation_members cm
-		INNER JOIN workspace_agent_bots b ON b.space_id = $1 AND b.bot_user_id = cm.user_id AND b.status <> 'deleted'
-		WHERE cm.conversation_id = $2 AND cm.user_id <> $3 AND cm.removed_at IS NULL
-		LIMIT 1
-	`, spaceID, conversationID, actorID).Scan(&botUserID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
-	}
+	allowed, err := botaccess.PassesConversationPolicy(ctx, q, spaceID, actorID, record.ID, record.Type)
 	if err != nil {
 		return false, internalError("check Agent Bot conversation visibility", err)
 	}
-	access, err := botaccess.LoadByUserID(ctx, q, spaceID, botUserID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
-	}
-	if err != nil {
-		return false, internalError("load Agent Bot conversation policy", err)
-	}
-	if access.Policy == nil {
-		return true, nil
-	}
-	return access.DirectAllows(actorID, true, false), nil
+	return allowed, nil
 }
 
 func filterVisibleConversationRecords(ctx context.Context, q botaccess.Queryer, spaceID, actorID string, records []ConversationRecord) ([]ConversationRecord, error) {
@@ -976,7 +947,7 @@ const messageSelect = `SELECT
 	m.id, m.conversation_id, COALESCE(m.topic_id, ''), m.author_id,
 	COALESCE(ur.remark, u.nickname, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE NULLIF(u.github_login, '') END, u.display_name, '成员') AS author_name,
 	u.nickname, ur.remark, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE u.github_login END, u.avatar_url,
-	m.author_kind, m.kind, m.client_message_id, m.content_json, m.plain_text,
+	m.author_kind, m.kind, m.client_message_id, m.content_json, m.plain_text, m.forwarded_from_json IS NOT NULL,
 	m.reply_to_message_id, m.created_at, m.edited_at, m.deleted_at, m.recalled_at, m.recall_reason,
 	p.pinned_by_user_id, p.created_at AS pinned_at
 FROM messages m
@@ -990,7 +961,7 @@ const pinSelect = `SELECT
 	m.id, m.conversation_id, COALESCE(m.topic_id, ''), m.author_id,
 	COALESCE(ur.remark, u.nickname, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE NULLIF(u.github_login, '') END, u.display_name, '成员') AS author_name,
 	u.nickname, ur.remark, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE u.github_login END, u.avatar_url,
-	m.author_kind, m.kind, m.client_message_id, m.content_json, m.plain_text,
+	m.author_kind, m.kind, m.client_message_id, m.content_json, m.plain_text, m.forwarded_from_json IS NOT NULL,
 	m.reply_to_message_id, m.created_at, m.edited_at, m.deleted_at, m.recalled_at, m.recall_reason
 FROM conversation_pinned_messages p
 INNER JOIN messages m ON m.id = p.message_id
@@ -1141,7 +1112,7 @@ func scanMessageRecord(row rowScanner) (MessageRecord, error) {
 	var authorID, clientID, replyID, authorNickname, authorRemark, authorLogin, avatarURL, pinBy *string
 	var pinAt *time.Time
 	var content string
-	if err := row.Scan(&record.ID, &record.ConversationID, &record.TopicID, &authorID, &record.AuthorName, &authorNickname, &authorRemark, &authorLogin, &avatarURL, &record.AuthorKind, &record.Kind, &clientID, &content, &record.PlainText, &replyID, &record.CreatedAt, &record.EditedAt, &record.DeletedAt, &record.RecalledAt, &record.RecallReason, &pinBy, &pinAt); err != nil {
+	if err := row.Scan(&record.ID, &record.ConversationID, &record.TopicID, &authorID, &record.AuthorName, &authorNickname, &authorRemark, &authorLogin, &avatarURL, &record.AuthorKind, &record.Kind, &clientID, &content, &record.PlainText, &record.Forwarded, &replyID, &record.CreatedAt, &record.EditedAt, &record.DeletedAt, &record.RecalledAt, &record.RecallReason, &pinBy, &pinAt); err != nil {
 		return MessageRecord{}, err
 	}
 	record.ContentJSON = []byte(content)
@@ -1177,7 +1148,7 @@ func scanPinRecord(row rowScanner) (PinRecord, error) {
 	var pin PinRecord
 	var authorID, clientID, replyID, authorNickname, authorRemark, authorLogin, avatarURL *string
 	var content string
-	if err := row.Scan(&pin.MessageID, &pin.PinnedByUserID, &pin.CreatedAt, &pin.Message.ID, &pin.Message.ConversationID, &pin.Message.TopicID, &authorID, &pin.Message.AuthorName, &authorNickname, &authorRemark, &authorLogin, &avatarURL, &pin.Message.AuthorKind, &pin.Message.Kind, &clientID, &content, &pin.Message.PlainText, &replyID, &pin.Message.CreatedAt, &pin.Message.EditedAt, &pin.Message.DeletedAt, &pin.Message.RecalledAt, &pin.Message.RecallReason); err != nil {
+	if err := row.Scan(&pin.MessageID, &pin.PinnedByUserID, &pin.CreatedAt, &pin.Message.ID, &pin.Message.ConversationID, &pin.Message.TopicID, &authorID, &pin.Message.AuthorName, &authorNickname, &authorRemark, &authorLogin, &avatarURL, &pin.Message.AuthorKind, &pin.Message.Kind, &clientID, &content, &pin.Message.PlainText, &pin.Message.Forwarded, &replyID, &pin.Message.CreatedAt, &pin.Message.EditedAt, &pin.Message.DeletedAt, &pin.Message.RecalledAt, &pin.Message.RecallReason); err != nil {
 		return PinRecord{}, err
 	}
 	pin.Message.ContentJSON = []byte(content)

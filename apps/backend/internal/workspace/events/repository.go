@@ -30,3 +30,10 @@ type EventLookup interface {
 type PayloadProjector interface {
 	ProjectEventPayload(ctx context.Context, actor *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error)
 }
+
+// A replay may contain hundreds of events from the same conversation. A
+// projector created for one replay can reuse current read models within it.
+// Authorization still runs separately for every event.
+type replayProjectorFactory interface {
+	newReplayProjector() PayloadProjector
+}

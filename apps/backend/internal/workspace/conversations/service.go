@@ -524,6 +524,7 @@ func projectMessage(record MessageRecord, actor *auth.Actor) (Message, error) {
 		ClientMessageID:       nullableString(record.ClientMessageID),
 		ContentJSON:           record.ContentJSON,
 		PlainText:             record.PlainText,
+		Forwarded:             record.Forwarded,
 		ReplyToMessageID:      nullableString(record.ReplyToMessageID),
 		CreatedAt:             record.CreatedAt,
 		EditedAt:              record.EditedAt,

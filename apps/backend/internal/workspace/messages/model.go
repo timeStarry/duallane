@@ -199,6 +199,7 @@ type Message struct {
 	ClientMessageID      *string              `json:"clientMessageId"`
 	Content              Content              `json:"content"`
 	PlainText            string               `json:"plainText"`
+	Forwarded            bool                 `json:"forwarded,omitempty"`
 	ReplyToMessageID     *string              `json:"replyToMessageId"`
 	CreatedAt            string               `json:"createdAt"`
 	EditedAt             *string              `json:"editedAt"`
@@ -242,6 +243,7 @@ type MessageRecord struct {
 	ClientMessageID     *string
 	ContentJSON         []byte
 	PlainText           string
+	Forwarded           bool
 	ReplyToMessageID    *string
 	CreatedAt           time.Time
 	EditedAt            *time.Time
@@ -426,7 +428,7 @@ func projectMessage(record MessageRecord, attachments []AttachmentRecord, reacti
 		ClientMessageID:     stringPointer(record.ClientMessageID),
 		ReplyToMessageID:    stringPointer(record.ReplyToMessageID),
 		CreatedAt:           formatTimestamp(record.CreatedAt),
-		EditedAt:            formatNullableTimestamp(record.EditedAt),
+		EditedAt:            FormatEditedAt(record.EditedAt),
 		DeletedAt:           formatNullableTimestamp(record.DeletedAt),
 		RecalledAt:          formatNullableTimestamp(record.RecalledAt),
 		RecallReason:        nil,
@@ -460,6 +462,7 @@ func projectMessage(record MessageRecord, attachments []AttachmentRecord, reacti
 	if err != nil {
 		return Message{}, err
 	}
+	message.Forwarded = record.Forwarded
 	message.Content = content
 	message.PlainText = content.PlainText
 	if record.ThreadSummary != nil && record.ThreadSummary.ReplyCount > 0 {
@@ -757,6 +760,16 @@ func formatTimestamp(value time.Time) string {
 		return ""
 	}
 	return value.UTC().Truncate(time.Millisecond).Format("2006-01-02T15:04:05.000Z")
+}
+
+// FormatEditedAt is both a public timestamp and the optimistic edit version.
+// Keep legacy millisecond formatting when exact, never round a newer version.
+func FormatEditedAt(value *time.Time) *string {
+	if value == nil || value.Nanosecond()%int(time.Millisecond) == 0 {
+		return formatNullableTimestamp(value)
+	}
+	formatted := value.UTC().Format(time.RFC3339Nano)
+	return &formatted
 }
 
 func formatNullableTimestamp(value *time.Time) *string {

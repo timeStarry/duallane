@@ -4,6 +4,7 @@ package messages
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -178,6 +179,42 @@ func pgMessageIntegrationCount(t *testing.T, ctx context.Context, pool *pgxpool.
 		t.Fatal(err)
 	}
 	return count
+}
+
+func TestPGForwardedMessageHistoryRetainsTextWithoutSourceMetadata(t *testing.T) {
+	f := newPGMessageIntegrationFixture(t)
+	message := createPGIntegrationMessage(t, f, "copy", "@all")
+	if _, err := f.pool.Exec(f.ctx, `UPDATE messages SET forwarded_from_json =
+		'{"sourceMessageId":"private-source","authorName":"private-author"}' WHERE id=$1`, message.ID); err != nil {
+		t.Fatal(err)
+	}
+	history, err := f.service.ListMessages(f.ctx, ListOptions{ActorID: "usr-bob", ConversationID: "conv-messages", Limit: 5})
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history entries=%d, err=%v", len(history), err)
+	}
+	record, err := NewPGRepository(f.pool).FindMessageForViewer(f.ctx, DefaultSpaceID, "conv-messages", message.ID, "usr-bob")
+	if err != nil || record == nil {
+		t.Fatalf("missing message row: %v", err)
+	}
+	single, err := ProjectMessage(*record, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, item := range []Message{message, history[0], single} {
+		raw, err := json.Marshal(item)
+		if err != nil || strings.Contains(string(raw), "private-") || item.PlainText != "@all" {
+			t.Fatalf("unexpected forward source or text in projection %d", i)
+		}
+		var wire struct {
+			Forwarded *bool `json:"forwarded"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if (i == 0 && wire.Forwarded != nil) || (i > 0 && (wire.Forwarded == nil || !*wire.Forwarded)) {
+			t.Fatalf("wrong forwarding state in projection %d", i)
+		}
+	}
 }
 
 func TestPGMessageLifecycleAndPersistence(t *testing.T) {

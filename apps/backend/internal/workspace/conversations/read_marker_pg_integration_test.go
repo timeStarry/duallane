@@ -274,6 +274,79 @@ func TestPGConversationReadMarkerMatchesNodeSemantics(t *testing.T) {
 	if lateRead.UnreadCount != 0 || lateRead.LastReadMessageID == nil || *lateRead.LastReadMessageID != lateMessageID {
 		t.Fatalf("late message receipt = unread %d, anchor %v", lateRead.UnreadCount, lateRead.LastReadMessageID)
 	}
+
+	t.Run("ignore display labels and prefer structured mentions over their preview", func(t *testing.T) {
+		cases := []struct {
+			plain, blocks string
+			want          int64
+		}{
+			{"@所有人", `[{"type":"mention","userId":"usr_read_owner","label":"所有人"}]`, 0},
+			{"@ALL", `[{"type":"mention","userId":"usr_read_owner","label":"ALL"}]`, 0},
+			{"@所有人", `[{"type":"link","label":"@所有人","url":"https://example.test/"}]`, 0},
+			{"@同名", `[{"type":"mention","userId":"usr_read_member","label":"同名"}]`, 1},
+			{"@所有人的日程", `[{"type":"text","text":"@所有人的日程"}]`, 0},
+			{"通知 @所有人。", `[{"type":"text","text":"通知 @所有人。"}]`, 1},
+			{"@ALl!", `[{"type":"text","text":"@ALl!"}]`, 1},
+			{"@全组", `[{"type":"mention","userId":"all","label":"全组"}]`, 1},
+			{"@all", `[]`, 1},
+		}
+		var expected int64
+		for i, tc := range cases {
+			id := fmt.Sprintf("mention-projection-%d", i)
+			if err := insertReadMarkerMessage(ctx, pool, group.ID, "usr_read_owner", id, tc.plain, now.Add(time.Duration(i+8)*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			content := fmt.Sprintf(`{"format":"duallane.message+json;v=1","blocks":%s}`, tc.blocks)
+			if _, err := pool.Exec(ctx, "UPDATE messages SET content_json = $2 WHERE id = $1", id, content); err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.GetConversation(ctx, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected += tc.want
+			if got.MentionCount != expected || got.UnreadCount != int64(i+1) {
+				t.Fatalf("case %d: got mentions=%d unread=%d, want %d and %d", i, got.MentionCount, got.UnreadCount, expected, i+1)
+			}
+		}
+	})
+
+	t.Run("forwarding retains the text and unread but never starts a second mention", func(t *testing.T) {
+		if _, err := service.MarkRead(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+		for i, tc := range []struct{ plain, blocks string }{
+			{"@同名", `[{"type":"mention","userId":"usr_read_member","label":"同名"}]`},
+			{"@所有人", `[{"type":"text","text":"@所有人"}]`},
+			{"@全组", `[{"type":"mention","userId":"all","label":"全组"}]`},
+			{"@all", `[]`},
+		} {
+			id := fmt.Sprintf("forwarded-%d", i)
+			if err := insertReadMarkerMessage(ctx, pool, group.ID, "usr_read_owner", id, tc.plain, now.Add(time.Duration(i+30)*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE messages SET content_json = $2,
+				forwarded_from_json = '{"sourceMessageId":"private-source","authorName":"private-author"}' WHERE id = $1`,
+				id, fmt.Sprintf(`{"format":"duallane.message+json;v=1","blocks":%s}`, tc.blocks)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.GetConversation(ctx, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.MentionCount != 0 || got.UnreadCount != int64(i+1) || got.FirstUnreadMessageID == nil || *got.FirstUnreadMessageID != "forwarded-0" {
+				t.Fatalf("forward %d changed the mention count or anchor: mentions=%d unread=%d", i, got.MentionCount, got.UnreadCount)
+			}
+		}
+		pin, err := service.Pin(ctx, PinInput{ActorID: "usr_read_owner", ConversationID: group.ID, MessageID: "forwarded-0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := service.ListPins(ctx, input)
+		if err != nil || len(list) != 1 || list[0].Message.PlainText != "@同名" || !pin.Message.Forwarded || !list[0].Message.Forwarded {
+			t.Fatalf("forwarded pin inconsistent: count=%d, err=%v", len(list), err)
+		}
+	})
 }
 
 func insertReadMarkerMessage(ctx context.Context, pool *pgxpool.Pool, conversationID, authorID, messageID, plainText string, createdAt time.Time) error {

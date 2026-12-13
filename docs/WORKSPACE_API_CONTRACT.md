@@ -58,6 +58,20 @@ Authentication:
 - If the session exists but no active space membership exists, the API returns a
   not-invited state and no Workspace data.
 
+Authenticated Web requests to Workspace and v1 routes may include one
+`X-DualLane-Expected-User` header with the previously confirmed user ID encoded
+by `encodeURIComponent`. The Go actor resolver authenticates the credentials
+first and compares the decoded value with the resolved ID. A missing header
+preserves existing clients' behavior. An empty, malformed, duplicate or
+mismatched value fails the actor check with `401 auth.required`. The header
+cannot select a user, grant a permission or replace a credential. Keep it out of
+logs, public sign-in requests and the private lane.
+
+This check prevents a stale tab from writing under a replacement browser cookie
+before it receives a sign-in or sign-out notification. For `POST /api/auth/logout`
+with a session cookie, the same precondition applies to the cookie's owner.
+A mismatch leaves the current session and cookie intact.
+
 Workspace success responses use route-specific resource envelopes. There is no
 mandatory top-level `data` or `meta` wrapper in the P0 implementation. This keeps
 the frontend contract lightweight while still making each response explicit:
@@ -186,6 +200,25 @@ Bootstrap must not include:
 - Storage keys or local filesystem paths.
 - Events that the viewer cannot see.
 
+### 4.1 Go v1 conversation summaries and recovery
+
+The Web and Android v1 clients also use `GET /api/v1/bootstrap`. A conversation
+may carry `lastMessageId`. This is the identifier for the same visible timeline
+row as the preview text and timestamp. An empty or fully hidden timeline omits
+the field. A recalled latest row retains its ID and timestamp with a placeholder
+and no author. An ID-only recall of a different row must not clear the preview.
+When talking to an older server, clients may use the last visible matching row
+in the supplied recent messages. They must not guess a match from text alone.
+
+`GET /api/v1/sync` continues to accept `sinceSeq` and `afterSeq`. HTTP and
+WebSocket replay apply current membership, visibility and projection checks.
+The page size counts visible events. If `hasMore` is true, continue after
+the last returned event sequence. A cursor outside the replay window, including
+one ahead of the server, returns `resetRequired` and an empty event list.
+For this response or a WebSocket `sync.required`, refresh the authorized
+snapshot before committing a new cursor. A failed refresh leaves recovery
+pending.
+
 ## 5. Authentication And Invite APIs
 
 GitHub login:
@@ -211,7 +244,10 @@ Existing-member email login uses `POST /api/v1/auth/email/send-code` with
 `code`. The send response contains a challenge ID, masked address, expiry,
 and retry interval for any valid email. The server sends a code only for an
 eligible account. Verification resolves the current login address again and
-requires the same active member. Web receives its session cookie. Requests
+requires the same active member. Web receives its session cookie plus a user
+and session expiry. A typed or pasted six-digit code belongs only to the
+address and challenge that requested it. A delayed challenge for a previous
+address must not replace the current field or its resend deadline. Requests
 with `client: "mobile"` receive the existing native session token response.
 See [email login and identity rules](WORKSPACE_AUTH_INVITE_DESIGN.md#existing-member-email-login).
 
@@ -535,6 +571,71 @@ Message response:
 }
 ```
 
+### Editing a Workspace timeline message
+
+`PATCH /api/v1/messages/:messageId` edits a visible message by its author in
+a conversation the author can still access. It does not edit independent topic
+messages, hidden rows, recalls or deleted content. This is a text and caption
+operation. It cannot upload a file or change the reply target.
+
+```json
+{
+  "plainText": "@小禾 **周六**见",
+  "blocks": [
+    { "type": "mention", "userId": "usr_02", "label": "小禾" },
+    { "type": "text", "text": " **周六**见" }
+  ],
+  "expectedEditedAt": "2026-12-10T09:05:00.123456Z"
+}
+```
+
+- Send editable source in `plainText`. Keep Markdown syntax and omit generated
+  attachment placeholders. The trimmed edit accepts up to 30,000 Unicode code
+  points and 100 KiB of UTF-8. An empty caption cannot replace a message.
+- The optional `blocks` array must reproduce that source exactly using text and
+  retained mention blocks. A recipient must match the stored ID and label in
+  source order. Removing a mention is allowed. Replacing a member with another
+  account of the same name, adding a new recipient, or turning a member named
+  “所有人” into a broadcast is rejected. Stored links use their URL or Markdown
+  link source. The server keeps attachment relationships from the database.
+- Clients without `blocks` can edit plain text. The server preserves unambiguous
+  mentions in unchanged ranges and rejects ambiguous recipients. Callers may
+  omit `expectedEditedAt` for legacy behavior. New clients send an empty string
+  for an unedited row or copy the last returned timestamp verbatim. Do not round
+  the fractional seconds through a millisecond-only date type.
+- A successful edit returns `{ ok: true, editedAt, plainText }`. Here `plainText`
+  is the server-generated preview, including attachment markers where applicable.
+  The receipt, history and `message.edited` projection use the same revision.
+- A stale base returns HTTP 409 with `v1.message_changed` and leaves the stored
+  message untouched. Retain the local draft and show the newly fetched original
+  alongside it. Retry only after review and another explicit save. The reviewed
+  revision remains the precondition even if another event arrives meanwhile.
+
+### Forwarding
+
+`POST /api/v1/messages/forward` accepts `{ targetConversationId, messageIds }`
+with 1–20 message IDs. The actor must be able to read the sources and access the
+target. The transaction returns HTTP 201 and `{ createdIds }` in submission order.
+A forwarded message exposes `forwarded: true` in its message projection. Ordinary
+messages can omit the flag. Do not expose the internal source metadata. Forwarded
+words and member labels are quoted content. Count the new message as ordinary
+unread when applicable, without creating a new mention or mention-only alert.
+
+A batch shares one creation timestamp. The server assigns sorted random IDs in
+submission order so history, read markers and bootstrap agree even on ties.
+The target's retention limit applies to the whole transaction. The response
+includes every created ID, while creation events only name surviving messages.
+
+### Thread replies and retention
+
+`POST /api/v1/messages/:messageId/thread` applies conversation retention in the
+same transaction as the reply and any title change. If a thread-only reply
+would immediately lose its root or be removed itself, return HTTP 409 with
+`v1.thread_retention` and roll back all changes including retention and events.
+Keep the draft. Only an explicit choice by the author can change its audience
+to include the main conversation. A reply also sent to the main conversation
+can still be read there if the root expires.
+
 Reserved P1/P2:
 
 ```text
@@ -627,6 +728,21 @@ Rules:
 - Stale pending upload cleanup is a server responsibility. P0 performs
   opportunistic cleanup during quota reads/reservations so abandoned browser
   uploads do not hold daily transfer amount indefinitely.
+
+### File sources in v1 search and conversation media
+
+A file hit may include `sourceMessageId` and, for a reply, `threadRootId`.
+Navigate to the root and then the specific reply when both are present.
+Global results prefer the original visible occurrence. Results scoped to a
+conversation choose the latest visible occurrence in that conversation and
+return an attachment only once. Missing source identifiers do not grant a
+history or download capability. A file operation always rechecks the current
+actor, source visibility, applicable quota and audit policy.
+
+A hidden or missing `around` anchor in an authorized conversation returns an
+empty window. Thread lookup requires a visible root. Personally hidden,
+deleted or recalled source rows must not disclose content in search or media
+results. See the [Go projection and authorization tests](backend/work-items/2026-12-12-im-continuity.md).
 
 ## 9.1 Personal Emote APIs
 
@@ -806,9 +922,18 @@ Client hello:
 {
   "type": "hello",
   "version": 1,
-  "lastSeq": 42
+  "lastSeq": 42,
+  "expectedUserId": "usr_01"
 }
 ```
+
+The optional `expectedUserId` is the Web client's previously confirmed user
+ID as a non-empty JSON string. Older clients may omit it. Browser WebSocket
+upgrades do not support custom headers, so the server applies this check to
+each hello after authenticating the upgrade credentials. A mismatch sends
+`auth.required` and closes with status `1008` before replay, presence
+registration or any application event. A malformed value yields
+`realtime.invalid`. Responses never disclose either ID on failure.
 
 Server ready:
 

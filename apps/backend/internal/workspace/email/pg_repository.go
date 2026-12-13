@@ -92,7 +92,7 @@ func (r *PGRepository) GetPreferences(ctx context.Context, userID string) (*Pref
 	if r == nil || r.pool == nil {
 		return nil, internalError("get email preferences", errors.New("workspace postgres pool is required"))
 	}
-	return getPreferences(ctx, r.pool, userID)
+	return getPreferences(ctx, r.pool, userID, false)
 }
 
 func (r *PGRepository) GetSpaceSettings(ctx context.Context, spaceID string) (*SMTPSettingsRecord, error) {
@@ -276,7 +276,7 @@ func (t *pgTx) LookupActor(ctx context.Context, spaceID, userID string) (*auth.A
 }
 
 func (t *pgTx) GetPreferences(ctx context.Context, userID string) (*PreferenceRecord, error) {
-	return getPreferences(ctx, t.tx, userID)
+	return getPreferences(ctx, t.tx, userID, false)
 }
 
 func (t *pgTx) GetSpaceSettings(ctx context.Context, spaceID string) (*SMTPSettingsRecord, error) {
@@ -351,7 +351,9 @@ func (t *pgTx) EnsurePreferences(ctx context.Context, actor *auth.Actor, now tim
 	if err != nil {
 		return nil, internalError("ensure email preferences", err)
 	}
-	return getPreferences(ctx, t.tx, actor.ID)
+	// A preference PATCH merges only the fields supplied on this device.
+	// Serialize the read with other updates so unrelated choices survive.
+	return getPreferences(ctx, t.tx, actor.ID, true)
 }
 
 func (t *pgTx) UpdatePreferences(ctx context.Context, userID string, enabled, immediate, digest bool, updatedAt time.Time) error {
@@ -389,6 +391,31 @@ func (t *pgTx) UpsertSpaceSettings(ctx context.Context, input SpaceSettingsWrite
 		return internalError("save email settings", err)
 	}
 	return nil
+}
+
+// DetachBoundAddress retires only the custom recipient matching the account
+// binding being removed. Its queued work and the binding share one transaction.
+func DetachBoundAddress(ctx context.Context, tx pgx.Tx, userID, previous string, now time.Time) error {
+	address := strings.ToLower(strings.TrimSpace(previous))
+	if address == "" {
+		return nil
+	}
+	updated, err := tx.Exec(ctx, `
+		UPDATE user_notification_preferences
+		SET email = NULL, email_verified_at = NULL, enabled = 0, updated_at = $3
+		WHERE user_id = $1 AND email_source = 'custom' AND lower(email) = $2
+	`, userID, address, normalizeTime(now))
+	if err != nil {
+		return internalError("detach notification address", err)
+	}
+	if updated.RowsAffected() == 0 {
+		return nil
+	}
+	mail := &pgTx{tx: tx}
+	if err := mail.CancelPendingJobs(ctx, userID, now); err != nil {
+		return err
+	}
+	return mail.DeleteUserDigestState(ctx, userID)
 }
 
 func (t *pgTx) CancelPendingJobs(ctx context.Context, userID string, cancelledAt time.Time) error {
@@ -568,11 +595,15 @@ func lookupActor(ctx context.Context, queryer pgQueryer, spaceID, userID string)
 	return &actor, nil
 }
 
-func getPreferences(ctx context.Context, queryer pgQueryer, userID string) (*PreferenceRecord, error) {
+func getPreferences(ctx context.Context, queryer pgQueryer, userID string, forUpdate bool) (*PreferenceRecord, error) {
 	var record PreferenceRecord
 	var email *string
 	var verified *time.Time
-	err := queryer.QueryRow(ctx, `SELECT user_id, email, email_source, email_verified_at, enabled = 1, immediate_enabled = 1, digest_enabled = 1, updated_at FROM user_notification_preferences WHERE user_id = $1`, userID).Scan(&record.UserID, &email, &record.EmailSource, &verified, &record.Enabled, &record.Immediate, &record.Digest, &record.UpdatedAt)
+	query := `SELECT user_id, email, email_source, email_verified_at, enabled = 1, immediate_enabled = 1, digest_enabled = 1, updated_at FROM user_notification_preferences WHERE user_id = $1`
+	if forUpdate {
+		query += " FOR UPDATE"
+	}
+	err := queryer.QueryRow(ctx, query, userID).Scan(&record.UserID, &email, &record.EmailSource, &verified, &record.Enabled, &record.Immediate, &record.Digest, &record.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -759,7 +790,7 @@ func listDigestStates(ctx context.Context, queryer pgQueryer, spaceID string, no
 
 func listEligibleUnreadMessages(ctx context.Context, queryer pgQueryer, spaceID, userID string, startedAt time.Time) ([]UnreadMessage, error) {
 	rows, err := queryer.Query(ctx, `
-		SELECT m.id, m.author_id, m.created_at, m.content_json,
+		SELECT m.id, m.author_id, m.created_at, m.forwarded_from_json IS NOT NULL, m.content_json,
 			COALESCE(we.seq, 0),
 			COALESCE(CASE WHEN m.topic_id IS NOT NULL THEN tm.notification_level ELSE cm.notification_level END, 'all'),
 			CASE WHEN m.topic_id IS NOT NULL THEN tm.last_read_seq ELSE cm.last_read_seq END,
@@ -782,7 +813,7 @@ func listEligibleUnreadMessages(ctx context.Context, queryer pgQueryer, spaceID,
 	items := make([]UnreadMessage, 0)
 	for rows.Next() {
 		var item UnreadMessage
-		if err := rows.Scan(&item.ID, &item.AuthorID, &item.CreatedAt, &item.ContentJSON, &item.EventSeq, &item.NotificationLevel, &item.LastReadSeq, &item.LastReadAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.AuthorID, &item.CreatedAt, &item.Forwarded, &item.ContentJSON, &item.EventSeq, &item.NotificationLevel, &item.LastReadSeq, &item.LastReadAt); err != nil {
 			return nil, internalError("scan unread email message", err)
 		}
 		item.CreatedAt = normalizeTime(item.CreatedAt)

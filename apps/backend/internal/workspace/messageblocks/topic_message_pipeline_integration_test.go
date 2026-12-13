@@ -62,6 +62,15 @@ func TestPGTopicUsesSharedMessagePipeline(t *testing.T) {
 	if image.Message.TopicID != topic.ID || len(image.Message.Attachments) != 1 || image.Message.AuthorName == "" {
 		t.Fatalf("incomplete shared projection: %+v", image.Message)
 	}
+	assertTopicAttachment := func(viewerID string, want int) {
+		t.Helper()
+		rows, err := messageRepo.ListAttachments(ctx, "spc_default", viewerID, []string{image.Message.ID})
+		if err != nil || len(rows[image.Message.ID]) != want {
+			t.Fatalf("viewer %s: got %d attachments, want %d: %v", viewerID, len(rows[image.Message.ID]), want, err)
+		}
+	}
+	assertTopicAttachment("topic-peer", 1)
+	assertTopicAttachment("topic-outside", 0)
 	for range 2 {
 		replay, err := topicService.CreateMessage(ctx, input)
 		if err != nil || replay.Message.ID != image.Message.ID {
@@ -202,6 +211,7 @@ func TestPGTopicUsesSharedMessagePipeline(t *testing.T) {
 	if _, err := topicService.Leave(ctx, topics.TopicInput{ActorID: "topic-peer", TopicID: topic.ID}); err != nil {
 		t.Fatal(err)
 	}
+	assertTopicAttachment("topic-peer", 0)
 	if _, err := messageService.AddReaction(ctx, messages.ReactionInput{ActorID: "topic-peer", MessageID: image.Message.ID, EmoteKey: "builtin:wave"}); err == nil {
 		t.Fatal("left member reacted")
 	}

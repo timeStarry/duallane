@@ -178,6 +178,7 @@ func newApplication(ctx context.Context, runtimeConfig config.WorkspaceConfig, l
 	var interactionService *interactions.Service
 	var overviewService *overview.Service
 	var bootstrapService *bootstrap.Service
+	var eventService *events.Service
 	var botService *bots.Service
 	var botGatewayService *botgateway.Service
 	var botGatewayWebSocket *botgateway.WebSocketHandler
@@ -419,7 +420,7 @@ func newApplication(ctx context.Context, runtimeConfig config.WorkspaceConfig, l
 		eventHub := realtime.NewHub()
 		eventRepository := events.NewPGRepository(pool)
 		eventRepository.SetBuiltinEmoteSource(builtinEmoteSource)
-		eventService := events.NewService(events.ServiceOptions{Repository: eventRepository})
+		eventService = events.NewService(events.ServiceOptions{Repository: eventRepository})
 		presenceService := presence.NewService(presence.ServiceOptions{Repository: presence.NewPGRepository(pool)})
 		bootstrapService = bootstrap.NewService(bootstrap.ServiceOptions{
 			Repository: bootstrap.NewPGRepository(pool), Members: memberService,
@@ -480,7 +481,10 @@ func newApplication(ctx context.Context, runtimeConfig config.WorkspaceConfig, l
 	var v1Handler *v1.HTTPHandler
 	var mobileNativePolicy func(context.Context) (mobileruntime.Policy, error)
 	if pool != nil {
-		v1Svc := v1.NewService(v1.NewPGRepository(pool, auth.DefaultSpaceID)).WithEmailSender(emailService).WithBlobStore(blobStore)
+		v1Svc := v1.NewService(v1.NewPGRepository(pool, auth.DefaultSpaceID)).
+			WithEventReplay(eventService).
+			WithEmailSender(emailService).
+			WithBlobStore(blobStore)
 		mobileNativePolicy = v1Svc.GetMobileNativePolicy
 		v1Handler = v1.NewHTTPHandler(v1Svc, authHandler).WithBotAuthenticator(botGatewayService).WithBotFilePipeline(fileService, botMessageService)
 	}

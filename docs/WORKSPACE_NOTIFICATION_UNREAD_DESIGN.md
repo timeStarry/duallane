@@ -166,28 +166,20 @@ Badge rules:
 
 ## 8. Mentions
 
-Mention support depends on structured message blocks:
+A personal mention targets the stored member ID, including when several members
+share a display name. A structured mention of one member named “所有人” remains a
+personal mention. Group broadcasts accept the reserved all-members ID and the
+bounded text forms `@all` and `@所有人`. Substrings in email addresses and longer
+identifiers do not match. The server uses the original blocks before falling back
+to the preview of a legacy message without blocks.
 
-```ts
-{ type: "mention"; userId: string; label: string }
-```
-
-Rules:
-
-- Backend validates mentioned member visibility.
-- Server computes mention targets from canonical blocks.
-- Client-submitted mention labels are display hints only.
-- Future bot mentions use the same block type but server computes bot
-  eligibility.
-
-P1 mention UI:
-
-- Type `@` to open member picker.
-- Selected member becomes mention block.
-- Message row highlights mentions of current user.
-- Conversation row shows mention badge.
-
-P0 can render existing mention blocks if present without offering a full picker.
+A forwarded message can still be unread. Its quoted member labels and broadcast
+words do not raise the mention count, apply a new mention highlight or trigger a
+mention-only notification or bot command. Re-editing a recalled forward as a new
+draft keeps personal names literal. The sender must resolve broadcast-like words
+before submitting a new message. An edit of an existing message must preserve the
+recipient identities retained in the source. An edit never counts as a second
+message.
 
 ## 9. Notification Preferences
 
@@ -213,11 +205,21 @@ P0:
 - Updates emit an actor-local realtime event so another session for the same
   user can refresh without exposing the preference to other members.
 
+Offline email reminders and Android notification permission are separate from
+the conversation level. A failed preference read must offer a retry and must not
+write defaults. During a save, keep the available choices in place and prevent
+overlapping changes. Restore the confirmed value on failure. Removing or replacing
+a bound login address disables and clears a matching custom reminder recipient
+and cancels pending delivery and digest state in the same transaction. A different
+custom address remains independent. This cannot recall mail already delivered.
+
 ## 10. Browser Push And OS Notifications
 
-Out of scope for P0.
+Browser push was outside the original P0. On Android the permission prompt is
+requested from notification settings. Dismissing the prompt leaves the setting
+off and does not open system settings.
 
-Future requirements:
+Delivery requirements apply to each active channel.
 
 - User opt-in is required.
 - Respect conversation notification level.

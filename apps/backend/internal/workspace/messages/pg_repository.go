@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/auth"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/botaccess"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/messagejobs"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/topics"
 )
@@ -147,7 +148,7 @@ func (s *PGRepository) ConversationMemberActive(ctx context.Context, spaceID, co
 	if s == nil || s.pool == nil {
 		return false, errors.New("workspace messages postgres pool is required")
 	}
-	return conversationMemberActive(ctx, s.pool, spaceID, conversationID, userID)
+	return botaccess.ConversationAccessible(ctx, s.pool, spaceID, userID, conversationID)
 }
 
 func (s *PGRepository) FindMessage(ctx context.Context, spaceID, conversationID, messageID string) (*MessageRecord, error) {
@@ -293,7 +294,7 @@ func (t *pgTx) GetConversation(ctx context.Context, spaceID, conversationID stri
 }
 
 func (t *pgTx) ConversationMemberActive(ctx context.Context, spaceID, conversationID, userID string) (bool, error) {
-	return conversationMemberActive(ctx, t.tx, spaceID, conversationID, userID)
+	return botaccess.ConversationAccessible(ctx, t.tx, spaceID, userID, conversationID)
 }
 
 func (t *pgTx) FindMessage(ctx context.Context, spaceID, conversationID, messageID string) (*MessageRecord, error) {
@@ -744,19 +745,6 @@ func getConversation(ctx context.Context, queryer pgQueryer, spaceID, conversati
 	return &record, nil
 }
 
-func conversationMemberActive(ctx context.Context, queryer pgQueryer, spaceID, conversationID, userID string) (bool, error) {
-	var active bool
-	err := queryer.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM conversation_members cm
-			INNER JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
-			WHERE cm.conversation_id = $2 AND cm.user_id = $3 AND cm.removed_at IS NULL
-		)
-	`, spaceID, conversationID, userID).Scan(&active)
-	return active, err
-}
-
 const messageSelect = `
 	SELECT
 		m.id,
@@ -773,6 +761,7 @@ const messageSelect = `
 		m.client_message_id,
 		m.content_json,
 		m.plain_text,
+		m.forwarded_from_json IS NOT NULL,
 		m.reply_to_message_id,
 		m.created_at,
 		m.edited_at,
@@ -817,7 +806,7 @@ func scanMessage(row pgx.Row) (*MessageRecord, error) {
 	var recallReasonText *string
 	err := row.Scan(&record.ID, &record.SpaceID, &record.ConversationID, &authorID, &record.AuthorName,
 		&authorNickname, &authorRemark, &authorGitHub, &authorAvatar, &record.AuthorKind, &record.Kind,
-		&clientID, &contentJSON, &record.PlainText, &replyID, &record.CreatedAt, &editedAt, &deletedAt,
+		&clientID, &contentJSON, &record.PlainText, &record.Forwarded, &replyID, &record.CreatedAt, &editedAt, &deletedAt,
 		&recalledAt, &recallReasonText, &record.Revision, &record.EventSeq, &record.PinnedByUserID, &record.PinnedAt, &record.TopicID, &record.ThreadRootID, &record.ThreadTitle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -855,6 +844,9 @@ func listMessages(ctx context.Context, queryer pgQueryer, options ListOptions) (
 			  AND m.topic_id IS NULL
 			  AND (m.thread_root_id IS NULL OR m.also_send_to_channel = TRUE)
 			  AND m.deleted_at IS NULL
+			  AND NOT EXISTS (
+				SELECT 1 FROM message_hidden_states h WHERE h.message_id = m.id AND h.user_id = $4
+			  )
 		`, spaceID, around, conversationID, options.ActorID))
 		if err != nil || anchor == nil {
 			return []MessageRecord{}, err
@@ -973,7 +965,7 @@ func scanMessageRows(rows pgx.Rows) (*MessageRecord, error) {
 	var recallReason *string
 	err := rows.Scan(&record.ID, &record.SpaceID, &record.ConversationID, &authorID, &record.AuthorName,
 		&authorNickname, &authorRemark, &authorGitHub, &authorAvatar, &record.AuthorKind, &record.Kind,
-		&clientID, &contentJSON, &record.PlainText, &replyID, &record.CreatedAt, &editedAt, &deletedAt,
+		&clientID, &contentJSON, &record.PlainText, &record.Forwarded, &replyID, &record.CreatedAt, &editedAt, &deletedAt,
 		&recalledAt, &recallReason, &record.Revision, &record.EventSeq, &record.PinnedByUserID, &record.PinnedAt, &record.TopicID, &record.ThreadRootID, &record.ThreadTitle)
 	if err != nil {
 		return nil, err
@@ -998,6 +990,22 @@ func listAttachments(ctx context.Context, queryer pgQueryer, spaceID, viewerID s
 	return listAttachmentsRows(ctx, queryer, spaceID, viewerID, messageIDs)
 }
 
+// VisibleMessageAttachmentSQL checks the attachment's own conversation as
+// well as the message a viewer can read. Forwarding copies a link, not a file
+// grant. Uploaders retain access to their uploads subject to direct-bot policy.
+// The caller supplies attachments a and an active viewer with viewer.user_id.
+const VisibleMessageAttachmentSQL = `(
+	a.visibility = 'space' OR (a.visibility = 'conversation' AND EXISTS (
+		SELECT 1 FROM conversations c WHERE c.id = a.conversation_id AND c.space_id = a.space_id
+		AND (a.uploader_id = viewer.user_id OR EXISTS (
+			SELECT 1 FROM conversation_members source_member
+			WHERE source_member.conversation_id = c.id AND source_member.user_id = viewer.user_id
+			AND source_member.removed_at IS NULL
+		))
+		AND ` + botaccess.DirectConversationVisibleSQL + `
+	))
+)`
+
 func listAttachmentsRows(ctx context.Context, queryer pgQueryer, spaceID, viewerID string, messageIDs []string) (map[string][]AttachmentRecord, error) {
 	result := make(map[string][]AttachmentRecord, len(messageIDs))
 	for _, id := range messageIDs {
@@ -1014,6 +1022,8 @@ func listAttachmentsRows(ctx context.Context, queryer pgQueryer, spaceID, viewer
 			a.created_at, a.completed_at
 		FROM message_attachments ma
 		INNER JOIN attachments a ON a.id = ma.attachment_id
+		INNER JOIN space_members viewer ON viewer.space_id = a.space_id AND viewer.user_id = $2
+			AND viewer.removed_at IS NULL AND viewer.role IN ('owner', 'admin', 'member')
 		INNER JOIN messages m ON m.id = ma.message_id AND m.space_id = $1
 		INNER JOIN users u ON u.id = a.uploader_id
 		LEFT JOIN space_members uploader_members
@@ -1025,6 +1035,10 @@ func listAttachmentsRows(ctx context.Context, queryer pgQueryer, spaceID, viewer
 			AND ur.target_user_id = u.id
 			AND uploader_members.user_id IS NOT NULL
 		WHERE a.space_id = $1 AND ma.message_id = ANY($3::text[])
+		  AND m.deleted_at IS NULL AND m.recalled_at IS NULL
+		  AND (m.topic_id IS NULL OR $2 IN `+activeTopicReadersSQL+`)
+		  -- A topic publishes private staging files only through this message association.
+		  AND (`+VisibleMessageAttachmentSQL+` OR (m.topic_id IS NOT NULL AND a.visibility = 'private_staging'))
 		ORDER BY ma.message_id, a.created_at ASC, a.id ASC
 	`, spaceID, viewerID, messageIDs)
 	if err != nil {
@@ -1378,6 +1392,16 @@ func listMessageThreadSummaries(ctx context.Context, queryer pgQueryer, spaceID,
 			LEFT JOIN user_remarks ur ON ur.owner_user_id = $2 AND ur.target_user_id = u.id
 			WHERE m.space_id = $1
 				AND m.thread_root_id = ANY($3::text[])
+				AND m.topic_id IS NULL
+				AND EXISTS (
+					SELECT 1 FROM messages root
+					WHERE root.id = m.thread_root_id AND root.space_id = m.space_id
+					  AND root.conversation_id = m.conversation_id AND root.deleted_at IS NULL
+					  AND root.topic_id IS NULL AND root.recalled_at IS NULL
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM message_hidden_states h WHERE h.user_id = $2 AND h.message_id IN (m.id, m.thread_root_id)
+				)
 				AND m.deleted_at IS NULL
 				AND m.recalled_at IS NULL
 		)

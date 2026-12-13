@@ -16,6 +16,7 @@ import (
 	platformstorage "github.com/timestarry/duallane/apps/backend/internal/platform/storage"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/auth"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/botgateway"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/events"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/files"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 	sdkgate "github.com/timestarry/duallane/apps/backend/internal/workspace/sdkgate"
@@ -63,9 +64,6 @@ func (s *stubRepo) GetBootstrap(_ context.Context, actorID string, _ time.Time) 
 		}},
 		EventCursor: 42,
 	}, nil
-}
-func (s *stubRepo) SyncDelta(_ context.Context, _ string, sinceSeq int64, _ int) (SyncDeltaResponse, error) {
-	return SyncDeltaResponse{CurrentSeq: sinceSeq + 2, HasMore: false, Events: []SyncEvent{{Seq: sinceSeq + 1, Type: "message.created"}}}, nil
 }
 func (s *stubRepo) Search(_ context.Context, _, _, _ string, _ int) (SearchResponse, error) {
 	return SearchResponse{Messages: []SearchMessageHit{{ID: "msg_1", PlainText: "hello"}}, Files: []SearchFileHit{}}, nil
@@ -138,11 +136,11 @@ func (s *stubRepo) SendConversationTyping(_ context.Context, _, convID, kind, st
 	s.typingState = state
 	return now.UTC().Add(5 * time.Second).Format(time.RFC3339Nano), nil
 }
-func (s *stubRepo) EditMessage(_ context.Context, actorID, msgID, text string, _ time.Time) error {
+func (s *stubRepo) EditMessage(_ context.Context, actorID, msgID string, edit MessageTextEdit, now time.Time) (MessageEditResult, error) {
 	s.editedActorID = actorID
 	s.editedMsgID = msgID
-	s.editedText = text
-	return nil
+	s.editedText = edit.PlainText
+	return MessageEditResult{PlainText: edit.PlainText, EditedAt: now}, nil
 }
 func (s *stubRepo) ForwardMessages(_ context.Context, _, _ string, ids []string, _ time.Time) ([]string, error) {
 	return ids, nil
@@ -626,6 +624,59 @@ func TestHTTPHandlerBootstrapEndpoint(t *testing.T) {
 	}
 	if !resp.Auth.Enabled || resp.Auth.CurrentUser.ID != "usr_fast_1" || len(resp.Conversations) != 1 || resp.EventCursor != 42 {
 		t.Fatalf("unexpected bootstrap payload: %+v", resp)
+	}
+}
+
+func TestBootstrapConversationLastMessageID(t *testing.T) {
+	for _, id := range []string{"", "msg_latest"} {
+		data, err := json.Marshal(V1BootstrapConversation{LastMessageID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		got, present := fields["lastMessageId"]
+		if present != (id != "") || (present && got != id) {
+			t.Fatalf("lastMessageId for %q = %v, present = %t", id, got, present)
+		}
+	}
+}
+
+type testEventReplay func(context.Context, events.ReplayInput) (events.ReplayResult, error)
+
+func (replay testEventReplay) Replay(ctx context.Context, in events.ReplayInput) (events.ReplayResult, error) {
+	return replay(ctx, in)
+}
+
+func TestHTTPSyncKeepsV1ShapeAndAuthenticatedReplayCursor(t *testing.T) {
+	convID := "conv_grp_1"
+	svc := NewService(&stubRepo{}).WithEventReplay(testEventReplay(func(_ context.Context, in events.ReplayInput) (events.ReplayResult, error) {
+		if in.ActorID != "usr_viewer" || in.LastSeq != 42 || in.Limit != 200 {
+			t.Fatalf("replay input = %+v", in)
+		}
+		return events.ReplayResult{
+			CurrentSeq: 50, HasMore: true,
+			Events: []events.Event{
+				{Seq: 45, Type: "conversation.read", ConversationID: &convID, Payload: map[string]any{"readAt": "2026-11-21T00:00:00Z"}, CreatedAt: "2026-11-21T00:00:00.000Z"},
+				{Seq: 46, Type: "emote.settings.updated", Payload: map[string]any{}},
+			},
+		}, nil
+	}))
+	router := chi.NewRouter()
+	NewHTTPHandler(svc, stubActorResolver{actor: &auth.Actor{ID: "usr_viewer", Kind: "human", Role: "member"}}).Mount(router)
+	for _, key := range []string{"sinceSeq", "afterSeq"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/sync?"+key+"=42&actorId=other", nil))
+		var result SyncDeltaResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.CurrentSeq != 50 || !result.HasMore || result.ResetRequired || len(result.Events) != 2 {
+			t.Fatalf("invalid delta: %d, %s", rec.Code, rec.Body.String())
+		}
+		first := result.Events[0]
+		if first.Seq != 45 || first.Type != "conversation.read" || first.ConversationID != convID || first.CreatedAt == "" || first.Payload["readAt"] == nil || result.Events[1].ConversationID != "" {
+			t.Fatalf("invalid event projection: %+v", result.Events)
+		}
 	}
 }
 
@@ -1509,5 +1560,13 @@ func TestBotConsoleOverviewUpgradeAndDoctorEndpoints(t *testing.T) {
 	r.ServeHTTP(docRec, docReq)
 	if docRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on bot doctor, got %d (%s)", docRec.Code, docRec.Body.String())
+	}
+}
+
+func TestThreadRetentionConflict(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeServiceError(rec, ErrThreadRetention)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "v1.thread_retention") || !strings.Contains(rec.Body.String(), "回复未发送") {
+		t.Fatalf("unexpected thread conflict %d %s", rec.Code, rec.Body.String())
 	}
 }

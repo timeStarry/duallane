@@ -251,6 +251,7 @@ type UnreadMessage struct {
 	ID                string
 	AuthorID          *string
 	CreatedAt         time.Time
+	Forwarded         bool
 	ContentJSON       []byte
 	EventSeq          int64
 	NotificationLevel string

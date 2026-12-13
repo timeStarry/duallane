@@ -30,7 +30,7 @@ Use these terms precisely in migration notes and evidence records:
 
 ### Current implementation map
 
-- The Go `1.26` language baseline and `go1.26.11` toolchain are declared in
+- The Go `1.26` language baseline and `go1.26.12` toolchain are declared in
   [`apps/backend/go.mod`](../../apps/backend/go.mod). The required module
   versions and the `staticcheck`/`govulncheck` tools are also declared there.
 - The exact Go checks are integrated through
@@ -71,7 +71,7 @@ Use these terms precisely in migration notes and evidence records:
 
 | Concern | Selection | Required use |
 | --- | --- | --- |
-| Language | Go 1.26 with candidate toolchain `go1.26.11` | Source authority is `apps/backend/go.mod`; test an upgrade before changing the `go` or toolchain directive |
+| Language | Go 1.26 with candidate toolchain `go1.26.12` | Test upgrades before changing the `go` or `toolchain` directive in `apps/backend/go.mod` |
 | Module layout | One module at `apps/backend` | Multiple commands, shared internal packages, no separate repositories |
 | HTTP server | Standard `net/http` | Server lifecycle, timeouts, cancellation, streaming, and middleware contracts |
 | Router | `github.com/go-chi/chi/v5` | Thin route grouping and parameters while retaining `http.Handler` compatibility |

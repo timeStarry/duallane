@@ -17,21 +17,22 @@ import (
 	platformpostgres "github.com/timestarry/duallane/apps/backend/internal/platform/postgres"
 )
 
-func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
+func newConversationFixture(t *testing.T, maxConns int32) (context.Context, *pgx.Conn, *pgxpool.Pool, time.Time) {
+	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(context.Background())
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	schema := fmt.Sprintf("duallane_v1_search_%d", time.Now().UnixNano())
+	schema := fmt.Sprintf("duallane_v1_conversation_%d", time.Now().UnixNano())
 	identifier := pgx.Identifier{schema}.Sanitize()
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+identifier); err != nil {
 		t.Fatal(err)
@@ -39,7 +40,9 @@ func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
-		_, _ = conn.Exec(cleanupCtx, "DROP SCHEMA IF EXISTS "+identifier+" CASCADE")
+		if _, err := conn.Exec(cleanupCtx, "DROP SCHEMA IF EXISTS "+identifier+" CASCADE"); err != nil {
+			t.Errorf("clean conversation fixture: %v", err)
+		}
 	})
 	if _, err := conn.Exec(ctx, "SET search_path TO "+identifier); err != nil {
 		t.Fatal(err)
@@ -104,6 +107,22 @@ func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	poolConfig, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	poolConfig.MaxConns = maxConns
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return ctx, conn, pool, now
+}
+
+func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
+	ctx, conn, pool, now := newConversationFixture(t, 4)
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO messages (
 			id, space_id, conversation_id, author_id, author_kind, kind,
@@ -134,17 +153,6 @@ func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	poolConfig, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	poolConfig.ConnConfig.RuntimeParams["search_path"] = schema
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-
 	repo := NewPGRepository(pool, "default")
 	res, err := repo.Search(ctx, "usr_member", "architecture", "files", 20)
 	if err != nil {
@@ -167,48 +175,7 @@ func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
 		t.Fatalf("unlinked attachment sourceMessageId = %q, want empty", unlinked.SourceMessageID)
 	}
 
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO users (id, github_login, display_name, kind, created_at)
-		VALUES ('bot_search_private', '__duallane_search_private__', 'Private Search Bot', 'bot', $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO space_members (space_id, user_id, role, joined_at)
-		VALUES ('default', 'bot_search_private', 'member', $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO workspace_agent_bots (id, space_id, owner_user_id, bot_user_id, mode, name, name_normalized, visibility_policy, conversation_policy, trigger_policy, status, created_at, updated_at)
-		VALUES ('agent_record_search_private', 'default', 'usr_owner', 'bot_search_private', 'external_agent', 'Private Search Bot', 'private search bot', 'private', 'direct-only', 'mention-or-command', 'active', $1, $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO workspace_agent_bot_settings (bot_id, space_id, visibility_policy, allow_direct, allow_group, access_policy, created_at, updated_at)
-		VALUES ('agent_record_search_private', 'default', 'private', 1, 0, $1::jsonb, $2, $2)
-	`, `{"version":2,"discovery":{"audience":"owner_only"},"direct":{"audience":"owner_only"},"groups":{"audience":"owner_only","allowBotTriggers":false}}`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO conversations (id, space_id, type, title, direct_key, created_by, created_at)
-		VALUES ('conv_search_private', 'default', 'direct', 'Private Search Bot', 'search-private-direct', 'usr_owner', $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO conversation_members (conversation_id, user_id, joined_at)
-		VALUES ('conv_search_private', 'usr_owner', $1), ('conv_search_private', 'usr_member', $1), ('conv_search_private', 'bot_search_private', $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO messages (id, space_id, conversation_id, author_id, author_kind, kind, content_format, content_json, plain_text, created_at)
-		VALUES ('msg_search_private', 'default', 'conv_search_private', 'usr_owner', 'human', 'user', 'duallane.message+json;v=1', '{}', 'private architecture secret', $1)
-	`, now); err != nil {
-		t.Fatal(err)
-	}
+	seedRestrictedDirect(t, ctx, conn, now)
 	privateSearch, err := repo.Search(ctx, "usr_member", "private architecture", "messages", 20)
 	if err != nil {
 		t.Fatal(err)
@@ -336,4 +303,50 @@ func TestPGSearchResolvesAttachmentSourceMessageFromJoinTable(t *testing.T) {
 		t.Fatalf("console read restored revoked access: trigger=%d context=%d", allowTrigger, allowContext)
 	}
 
+}
+
+func seedRestrictedDirect(t *testing.T, ctx context.Context, conn *pgx.Conn, now time.Time) {
+	t.Helper()
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (id, github_login, display_name, kind, created_at)
+		VALUES ('bot_search_private', '__duallane_search_private__', 'Private Search Bot', 'bot', $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO space_members (space_id, user_id, role, joined_at)
+		VALUES ('default', 'bot_search_private', 'member', $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO workspace_agent_bots (id, space_id, owner_user_id, bot_user_id, mode, name, name_normalized, visibility_policy, conversation_policy, trigger_policy, status, created_at, updated_at)
+		VALUES ('agent_record_search_private', 'default', 'usr_owner', 'bot_search_private', 'external_agent', 'Private Search Bot', 'private search bot', 'private', 'direct-only', 'mention-or-command', 'active', $1, $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO workspace_agent_bot_settings (bot_id, space_id, visibility_policy, allow_direct, allow_group, access_policy, created_at, updated_at)
+		VALUES ('agent_record_search_private', 'default', 'private', 1, 0, $1::jsonb, $2, $2)
+	`, `{"version":2,"discovery":{"audience":"owner_only"},"direct":{"audience":"owner_only"},"groups":{"audience":"owner_only","allowBotTriggers":false}}`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO conversations (id, space_id, type, title, direct_key, created_by, created_at)
+		VALUES ('conv_search_private', 'default', 'direct', 'Private Search Bot', 'search-private-direct', 'usr_owner', $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO conversation_members (conversation_id, user_id, joined_at)
+		VALUES ('conv_search_private', 'usr_owner', $1), ('conv_search_private', 'usr_member', $1), ('conv_search_private', 'bot_search_private', $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO messages (id, space_id, conversation_id, author_id, author_kind, kind, content_format, content_json, plain_text, created_at)
+		VALUES ('msg_search_private', 'default', 'conv_search_private', 'usr_owner', 'human', 'user', 'duallane.message+json;v=1', '{}', 'private architecture secret', $1)
+	`, now); err != nil {
+		t.Fatal(err)
+	}
 }

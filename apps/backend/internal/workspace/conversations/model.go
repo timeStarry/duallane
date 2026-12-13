@@ -120,6 +120,7 @@ type MessageRecord struct {
 	ClientMessageID     *string
 	ContentJSON         []byte
 	PlainText           string
+	Forwarded           bool
 	ReplyToMessageID    *string
 	CreatedAt           time.Time
 	EditedAt            *time.Time

@@ -459,6 +459,53 @@ func TestPGBotAgentAuthorizationHashInvalidatesOnCapabilityTightening(t *testing
 	}
 }
 
+func TestPGForwardedBotMentionDoesNotActivateAGroupTask(t *testing.T) {
+	f := openAgentPlatformPGFixture(t)
+	const group, direct = "forward-group", "conversation-botgateway"
+	agentPlatformSetPolicy(t, f, f.auth.BotID, agentPlatformPolicy(false), true)
+	agentPlatformInsertConversation(t, f, group, "group", "user-owner-botgateway", f.auth.UserID)
+	agentPlatformAuthorizeGroup(t, f, f.auth.BotID, group)
+
+	for i, tc := range []struct {
+		name, room, target, policy string
+		forward, allow             bool
+	}{
+		{"original", group, f.auth.UserID, "mention-or-command", false, true},
+		{"copy", group, f.auth.UserID, "mention-or-command", true, false},
+		{"broadcast-copy", group, "all", "mention-or-command", true, false},
+		{"direct-copy", direct, f.auth.UserID, "mention-or-command", true, true},
+		{"all-messages", group, f.auth.UserID, "all-messages", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := f.pool.Exec(f.ctx, `UPDATE workspace_agent_bot_settings SET trigger_policy=$1 WHERE bot_id=$2`, tc.policy, f.auth.BotID); err != nil {
+				t.Fatal(err)
+			}
+			event := agentPlatformEventInput{
+				BotID: f.auth.BotID, ConversationID: tc.room, AuthorID: "user-owner-botgateway",
+				MessageID: "message-" + tc.name, EventID: "event-" + tc.name, DeliveryID: "delivery-" + tc.name,
+				Sequence: int64(i + 10), Text: "@bot", CreatedAt: f.now.Add(-time.Minute),
+				Blocks: []map[string]any{{"type": "mention", "userId": tc.target, "label": "bot"}},
+			}
+			agentPlatformInsertMessageEventDelivery(t, f, event)
+			if tc.forward {
+				if _, err := f.pool.Exec(f.ctx, `UPDATE messages SET forwarded_from_json =
+					'{"sourceMessageId":"private-source"}' WHERE id=$1`, event.MessageID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Even a delivery queued by an older server must recheck the stored row.
+			task, err := f.service.CreateAgentTask(f.ctx, f.auth, event.EventID)
+			if tc.allow {
+				if err != nil || task == nil {
+					t.Fatalf("ordinary delivery blocked: %v", err)
+				}
+			} else if task != nil || !isCode(err, "task.authorization_required") {
+				t.Fatalf("copied mention activated a task: %v", err)
+			}
+		})
+	}
+}
+
 func TestPGBotAgentGroupRemovalRevokesTaskReadAndPublish(t *testing.T) {
 	fixture := openAgentPlatformPGFixture(t)
 	agentPlatformSetPolicy(t, fixture, fixture.auth.BotID, agentPlatformPolicy(false), true)
