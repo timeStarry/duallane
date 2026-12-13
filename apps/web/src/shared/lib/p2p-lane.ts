@@ -105,9 +105,15 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+export class InvalidRoomKey extends Error {
+  constructor(reason: "encoding" | "length") {
+    super(reason === "encoding" ? "无效的 Base64URL 端到端加密密钥编码" : "无效的端到端加密密钥长度");
+  }
+}
+
 function fromBase64Url(str: string): Uint8Array {
   if (!str || !/^[A-Za-z0-9_-]+$/.test(str) || str.length % 4 === 1) {
-    throw new Error("无效的 Base64URL 端到端加密密钥编码");
+    throw new InvalidRoomKey("encoding");
   }
   const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
   const bin = atob(padded);
@@ -140,10 +146,13 @@ export async function generateRoomKeyString(): Promise<string> {
 }
 
 export async function deriveAesKey(keyStr: string): Promise<{ key: CryptoKey; fingerprint: string }> {
+  if (keyStr.length > 43) throw new InvalidRoomKey("encoding");
   const raw = fromBase64Url(keyStr);
   if (raw.byteLength !== 16 && raw.byteLength !== 24 && raw.byteLength !== 32) {
-    throw new Error("无效的端到端加密密钥长度");
+    throw new InvalidRoomKey("length");
   }
+  // atob silently accepts nonzero padding bits. One key must have only one spelling.
+  if (toBase64Url(raw) !== keyStr) throw new InvalidRoomKey("encoding");
   const buf = new ArrayBuffer(raw.byteLength);
   new Uint8Array(buf).set(raw);
   const key = await crypto.subtle.importKey("raw", buf, { name: "AES-GCM" }, false, [
@@ -203,9 +212,10 @@ export function extractP2PRoomFromUrl(
   if (!match) return null;
   const hash = loc.hash.replace(/^#/, "");
   const params = new URLSearchParams(hash);
-  const keyStr = (params.get("k") || "").trim();
-  if (!keyStr) return null;
-  return { roomId: match[1], keyStr };
+  const keyStr = params.get("k");
+  if (keyStr === null) return null;
+  // Ambiguous fragments take the same local error path as malformed keys.
+  return { roomId: match[1], keyStr: params.size === 1 && !hash.includes("&") ? keyStr : "" };
 }
 
 export function hasP2PRoomInUrl(
@@ -444,9 +454,9 @@ export function connectP2PRoomTransport(
   };
 
   const sendEncryptedEnvelope = async (envelope: P2PDataEnvelope): Promise<boolean> => {
-    if (socket.readyState !== WebSocket.OPEN) return false;
+    if (closedIntentionally || socket.readyState !== WebSocket.OPEN) return false;
     const { nonce, ciphertext } = await encryptP2PBytes(aesKey, JSON.stringify(envelope));
-    if (socket.readyState !== WebSocket.OPEN) return false;
+    if (closedIntentionally || socket.readyState !== WebSocket.OPEN) return false;
     socket.send(
       JSON.stringify({
         type: "secure",
@@ -489,7 +499,7 @@ export function connectP2PRoomTransport(
   });
 
   socket.addEventListener("message", (event) => {
-    if (typeof event.data !== "string") return;
+    if (closedIntentionally || typeof event.data !== "string") return;
     let frame: Record<string, unknown>;
     try {
       frame = JSON.parse(event.data) as Record<string, unknown>;
@@ -544,13 +554,15 @@ export function connectP2PRoomTransport(
       const ciphertext = frame.ciphertext;
       incomingChain = incomingChain
         .then(async () => {
+          if (closedIntentionally) return;
           let decrypted: string;
           try {
             decrypted = await decryptP2PBytes(aesKey, nonce, ciphertext);
           } catch {
-            callbacks.onKeyMismatch();
+            if (!closedIntentionally) callbacks.onKeyMismatch();
             return;
           }
+          if (closedIntentionally) return;
           const parsed = parseEnvelope(decrypted);
           if (!parsed) return;
           if (parsed.kind === "chat") {

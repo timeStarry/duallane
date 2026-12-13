@@ -1,4 +1,12 @@
 import { create } from "zustand";
+import { compareEditRevision, withNewerEdit } from "./message-revisions";
+import { projectRecall, protectSummary, recallMatchesSummary, redactRecalled, sourceRecalled, type MessageRecalls } from "./message-recalls";
+import { createPinWrites, visiblePreferences } from "./pin-writes";
+import {
+  BROADCAST_WARNING, buildTextAndMentionBlocks, canEditMessageBody, messageDraft, prepareMessageEdit, recalledMessageDraft, unsafeMemberBroadcast,
+} from "./draft-mentions";
+import { confirmWorkspaceReconnect } from "@/shared/lib/workspace-session";
+import { addHistoryPage, insertReceivedMessage, reconcileLatest, reconcileSnapshot, withPendingRows, type HistoryTarget } from "./history-window";
 import type { DualLaneCardKitDocument } from "@duallane/protocol";
 import { readWorkspaceCardReferences, type WorkspaceCardReference } from "@/shared/lib/workspace-cards";
 import {
@@ -8,21 +16,27 @@ import {
   type DevInviteProfileInput,
   type EmoteCollectionShareSummaryDTO,
   type SystemAnnouncementDTO,
-  type ThreadReplyItem,
   type ThreadViewResponse,
 } from "@/shared/lib/api-v1";
 import { emotePacks } from "@/emotes";
+import { discardUnavailableMedia, useLaneStore } from "@/entities/lane/store";
 import { useEmoteStore } from "@/entities/emote/store";
 import { useDisplayPrefsStore } from "@/shared/lib/display-prefs";
 import { buildDevPreviewFixture } from "./demo-fixture";
-import { isReadAnchor, readConversationUnread, unreadMessage, type ConversationUnread } from "./unread";
+import {
+  isReadAnchor, readConversationUnread, remainingLiveIds, unreadMessage, unreadProjection, type ConversationUnread,
+} from "./unread";
+import { isPreviewableImageMimeType } from "@/workspace-image-files";
 import { mergeWorkspaceMessageWindow } from "@/workspace-conversation-state";
 import {
+  forgetWorkspaceConversation,
   loadWorkspaceDrafts,
   loadWorkspaceScrolls,
   saveWorkspaceDraft,
   saveWorkspaceScroll,
   setWorkspaceSyncCursor,
+  type DraftMention,
+  type WorkspaceDraft,
 } from "@/shared/lib/draft-db";
 import {
   buildP2PShareUrl,
@@ -30,8 +44,8 @@ import {
   createRemoteP2PRoom,
   createSafeP2PBlobUrl,
   deriveAesKey,
-  encryptP2PPayload,
   generateRoomKeyString,
+  InvalidRoomKey,
   P2P_MAX_FILE_BYTES,
   scrubP2PRoomFromUrl,
   type P2PChatMessage,
@@ -69,6 +83,15 @@ export interface TypingIndicatorEntry {
 export interface RecalledDraftEntry {
   text: string;
   replyToId?: string;
+  mentions?: DraftMention[];
+}
+
+export const MESSAGE_EDIT_CONFLICT = "消息已在其他设备更改，修改已保留，请核对后重试";
+
+interface MessageEditContext {
+  target: V1Message;
+  mentions?: DraftMention[];
+  onError?: (message: string) => void;
 }
 
 export interface V1MessageAttachment {
@@ -97,6 +120,7 @@ export type V1MessageBlock =
 
 export interface V1Message {
   id: string;
+  forwarded?: boolean;
   clientMessageId?: string;
   conversationId: string;
   kind?: "user" | "bot" | "system";
@@ -106,7 +130,9 @@ export interface V1Message {
   plainText: string;
   blocks?: V1MessageBlock[];
   replyToId?: string;
+  topicId?: string;
   threadRootId?: string;
+  alsoSendToChannel?: boolean;
   threadTitle?: string;
   threadReplyCount?: number;
   threadLastRepliedAt?: string;
@@ -118,6 +144,7 @@ export interface V1Message {
     createdAt: string;
   }>;
   editedAt?: string;
+  editedLocally?: boolean;
   recalledAt?: string;
   hiddenByCurrentUser?: boolean;
   creationSeq?: number;
@@ -142,6 +169,7 @@ export interface V1Conversation {
   mentionCount: number;
   pinnedMessageIds: string[];
   memberIds: string[];
+  lastMessageId?: string;
   lastMessageText?: string;
   lastMessageAt?: string;
   lastMessageSenderId?: string;
@@ -157,18 +185,18 @@ export interface V1Conversation {
   };
 }
 
-export interface DraftEntry {
-  text: string;
-  replyToMessageId?: string;
-}
+export type DraftEntry = WorkspaceDraft;
+export { buildTextAndMentionBlocks };
 
 export type WorkspaceAvailability = "checking" | "ready" | "disabled" | "unreachable";
 
 interface WorkspaceState {
+  sessionEpoch: number;
   isPreviewMode: boolean;
   authStatus: "checking" | "unauthenticated" | "authenticated";
   workspaceAvailability: WorkspaceAvailability;
   workspaceStatusMessage: string | null;
+  logoutWarning: "unconfirmed" | "retrying" | "accountChanged" | null;
   connectionStatus: "connected" | "reconnecting" | "offline";
   currentUser: V1User | null;
   boundEmail: string;
@@ -194,16 +222,21 @@ interface WorkspaceState {
   }) | null;
   liveIncomingIdsByConv: Record<string, readonly string[]>;
   highlightedMessageId: string | null;
+  historyTarget: HistoryTarget | null;
+  historyGapsByConv: Record<string, readonly string[]>;
   threadsByRootId: Record<string, ThreadViewResponse>;
+  recalledMessageIds: MessageRecalls;
 
   drafts: Record<string, DraftEntry>;
   scrollTops: Record<string, number>;
-  editingMessageId: string | null;
   typingByConv: Record<string, TypingIndicatorEntry[]>;
   recalledDrafts: Record<string, RecalledDraftEntry>;
 
   // P2P Direct Lane (Strict RAM-only!)
+  p2pSessionEpoch: number;
   p2pRoom: P2PRoomSession | null;
+  pendingP2PInvite: (() => void) | null;
+  cancelP2PInvite: () => void;
   p2pAesKey: CryptoKey | null;
   p2pMessages: P2PChatMessage[];
   p2pDraft: string;
@@ -211,24 +244,29 @@ interface WorkspaceState {
   bootstrapWorkspace: () => Promise<void>;
   acceptInviteAndBootstrap: (inviteCode: string, profile?: DevInviteProfileInput) => Promise<void>;
   logout: () => Promise<void>;
+  invalidateWorkspaceSession: (offline: boolean, accountChanged?: boolean) => void;
+  retryLogout: () => Promise<void>;
+  dismissLogoutWarning: () => void;
   selectConversation: (conversationId: string) => void;
-  loadConversationMessages: (conversationId: string) => Promise<void>;
+  loadConversationMessages: (conversationId: string, keepPosition?: boolean) => Promise<void>;
   loadOlderMessages: (conversationId: string) => Promise<number>;
-  loadMessagesAround: (conversationId: string, messageId: string) => Promise<boolean>;
+  loadHistoryGap: (conversationId: string, after: string) => Promise<boolean>;
+  dismissHistoryTarget: () => void;
   hasMoreBeforeByConv: Record<string, boolean>;
   loadingOlderByConv: Record<string, boolean>;
-  markVisibleConversationRead: (conversationId: string, messageId: string) => Promise<void>;
+  markVisibleConversationRead: (conversationId: string, messageId: string, retry?: boolean) => Promise<void>;
   jumpToMessage: (conversationId: string, messageId: string) => void;
   clearHighlightedMessage: () => void;
-  setDraft: (conversationId: string, text: string, replyToMessageId?: string) => void;
+  setDraft: (conversationId: string, value: string | DraftEntry, replyToMessageId?: string) => void;
   setScrollTop: (conversationId: string, scrollTop: number) => void;
-  setEditingMessageId: (messageId: string | null) => void;
 
   sendWorkspaceMessage: (
     conversationId: string,
     text: string,
     replyToId?: string,
-    attachments?: V1MessageAttachment[]
+    attachments?: V1MessageAttachment[],
+    mentions?: DraftMention[],
+    explicitMentionsOnly?: true
   ) => Promise<void>;
   sendCustomSticker: (
     conversationId: string,
@@ -238,13 +276,15 @@ interface WorkspaceState {
   sendStickerPackShare: (
     conversationId: string,
     share: EmoteCollectionShareSummaryDTO
-  ) => Promise<void>;
-  editWorkspaceMessage: (conversationId: string, messageId: string, newText: string) => Promise<void>;
+  ) => Promise<boolean>;
+  retryWorkspaceMessage: (conversationId: string, messageId: string) => Promise<void>;
+  editWorkspaceMessage: (conversationId: string, messageId: string, newText: string, context?: MessageEditContext) => Promise<boolean>;
+  reviewWorkspaceEdit: (opened: V1Message) => Promise<V1Message | undefined>;
   recallWorkspaceMessage: (conversationId: string, messageId: string) => Promise<void>;
   toggleReaction: (conversationId: string, messageId: string, emoji: string) => Promise<void>;
   togglePinMessage: (conversationId: string, messageId: string) => Promise<void>;
   togglePinConversation: (conversationId: string) => Promise<void>;
-  updateUserPreferences: (patch: Record<string, unknown>) => Promise<void>;
+  updateUserPreferences: (patch: Record<string, unknown>) => Promise<boolean>;
   createGroup: (title: string, memberIds: string[], avatar?: string) => Promise<string | null>;
   updateGroupProfile: (
     conversationId: string,
@@ -256,7 +296,7 @@ interface WorkspaceState {
   leaveGroup: (conversationId: string) => Promise<void>;
   applyRealtimeEvent: (eventObj: Record<string, unknown>) => void;
   forwardMessage: (messageIds: string[], targetConversationId: string) => Promise<void>;
-  loadThread: (rootMessageId: string) => Promise<void>;
+  loadThread: (rootMessageId: string, signal?: AbortSignal, conversationId?: string) => Promise<void>;
   sendThreadReply: (rootMessageId: string, text: string, alsoSendToChannel: boolean) => Promise<void>;
   triggerCardAction: (cardId: string, actionId: string, payload?: Record<string, unknown>) => Promise<void>;
   patchMemberLocal: (userId: string, patch: Partial<V1User>) => void;
@@ -283,20 +323,20 @@ interface WorkspaceState {
 }
 
 let activeP2PTransport: P2PRoomTransport | null = null;
-let activeP2PRoomToken = "";
-let activeP2PJoinPromise: Promise<void> | null = null;
 const queuedP2PFileBytes = new Map<
   string,
   { fileName: string; mimeType: string; bytes: Uint8Array; caption?: string }
 >();
 let activeWorkspaceSocket: WebSocket | null = null;
-let workspaceReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let workspaceReconnect: {
+  controller: AbortController;
+  refreshIfBehind: (head: number, missedConversation: boolean) => Promise<void> | undefined;
+  trackSnapshot: () => (() => void) | undefined;
+} | undefined;
 
 function teardownWorkspaceSocket() {
-  if (workspaceReconnectTimer) {
-    clearTimeout(workspaceReconnectTimer);
-    workspaceReconnectTimer = null;
-  }
+  workspaceReconnect?.controller.abort();
+  workspaceReconnect = undefined;
   if (activeWorkspaceSocket) {
     const ws = activeWorkspaceSocket;
     activeWorkspaceSocket = null;
@@ -369,29 +409,21 @@ export function computeGlobalAlertUnreadCount(
 }
 
 function messageMentionsCurrentUser(
-  message: Pick<V1Message, "blocks" | "plainText">,
-  currentUserId?: string
+  message: Pick<V1Message, "blocks" | "plainText" | "forwarded">,
+  currentUserId: string | undefined,
+  group: boolean
 ): boolean {
-  if (Array.isArray(message.blocks)) {
-    for (const block of message.blocks) {
-      if (block.type === "mention") {
-        const uid = String(block.userId || "").trim();
-        const label = String(block.label || "").trim().toLowerCase();
-        if (
-          (currentUserId && uid === currentUserId) ||
-          uid.toLowerCase() === "all" ||
-          label === "all" ||
-          label === "所有人"
-        ) {
-          return true;
-        }
-      }
+  if (message.forwarded) return false;
+  // A public display name (even “所有人”) is not a broadcast. Only legacy
+  // records without content blocks use the flattened preview for this check.
+  const broadcast = /(^|\s)@(all|所有人)(?=$|[\s,.!?，。！？])/i;
+  if (!message.blocks?.length) return group && broadcast.test(message.plainText || "");
+  return message.blocks.some((block) => {
+    if (block.type === "mention") {
+      return (!!currentUserId && block.userId === currentUserId) || (group && block.userId === "all");
     }
-  }
-  if (message.plainText && /(^|\s)@(all|所有人)($|[\s,.!?，。！？])/i.test(message.plainText)) {
-    return true;
-  }
-  return false;
+    return group && block.type === "text" && broadcast.test(block.text);
+  });
 }
 
 function parseNotificationLevel(raw: unknown): ConversationNotificationLevel | undefined {
@@ -408,10 +440,7 @@ function sanitizePublicMemberLabel(raw: string, fallback = "Bot"): string {
   return cleaned;
 }
 
-function mapRawBlocks(
-  rawContent: unknown,
-  members?: Record<string, V1User>
-): V1MessageBlock[] | undefined {
+function mapRawBlocks(rawContent: unknown): V1MessageBlock[] | undefined {
   if (!rawContent || typeof rawContent !== "object") return undefined;
   const blocksRaw = (rawContent as Record<string, unknown>).blocks;
   if (!Array.isArray(blocksRaw) || blocksRaw.length === 0) return undefined;
@@ -422,13 +451,12 @@ function mapRawBlocks(
       out.push({ type: "text", text: b.text });
     } else if (t === "mention" && b.userId) {
       const uid = String(b.userId);
-      const rawLabel = String(b.label || uid);
-      const resolvedLabel =
-        members?.[uid]?.displayName || sanitizePublicMemberLabel(rawLabel, uid);
+      // The renderer resolves current names separately. Only the original
+      // label and user ID identify the stored block for a later edit.
       out.push({
         type: "mention",
         userId: uid,
-        label: resolvedLabel,
+        label: String(b.label || uid),
       });
     } else if (t === "link" && b.url) {
       out.push({
@@ -505,7 +533,7 @@ function mapRawAttachments(
       ? `/api/workspace/files/${encodeURIComponent(id)}/download`
       : "";
     const defaultPreviewUrl =
-      id && mimeType.startsWith("image/")
+      id && isPreviewableImageMimeType(mimeType)
         ? `/api/workspace/files/${encodeURIComponent(id)}/preview`
         : defaultDownloadUrl;
     const downloadUrl = String(a.downloadUrl || a.url || defaultDownloadUrl);
@@ -539,77 +567,6 @@ export function computeOwnMessageStatus(
     }
   }
   return "sent";
-}
-
-function isMentionBoundaryChar(ch: string | undefined): boolean {
-  if (!ch) return true;
-  return /[\s,.;:!?，。；：！？、)）\]】]/u.test(ch);
-}
-
-export function buildTextAndMentionBlocks(
-  text: string,
-  conv: V1Conversation | undefined,
-  members: Record<string, V1User>,
-  currentUserId?: string
-): Array<Record<string, unknown>> {
-  if (!text) return [];
-  const candidateIds = conv?.memberIds || [];
-  const candidates = candidateIds
-    .filter((uid) => Boolean(uid && uid !== currentUserId && members[uid]?.displayName))
-    .map((uid) => ({ id: uid, displayName: members[uid].displayName.trim() }))
-    .filter((item) => item.displayName.length > 0)
-    .sort((a, b) => b.displayName.length - a.displayName.length);
-
-  if (candidates.length === 0 || !text.includes("@")) {
-    return [{ type: "text", text }];
-  }
-
-  const blocks: Array<Record<string, unknown>> = [];
-  let textStart = 0;
-  let cursor = 0;
-
-  while (cursor < text.length) {
-    const atIdx = text.indexOf("@", cursor);
-    if (atIdx === -1) break;
-
-    let matched: { id: string; displayName: string } | null = null;
-    for (const c of candidates) {
-      if (text.startsWith(c.displayName, atIdx + 1)) {
-        const nextChar = text[atIdx + 1 + c.displayName.length];
-        if (isMentionBoundaryChar(nextChar)) {
-          matched = c;
-          break;
-        }
-      }
-    }
-
-    if (matched) {
-      if (atIdx > textStart) {
-        const plainSlice = text.slice(textStart, atIdx);
-        if (plainSlice) {
-          blocks.push({ type: "text", text: plainSlice });
-        }
-      }
-      blocks.push({
-        type: "mention",
-        userId: matched.id,
-        label: matched.displayName,
-      });
-      cursor = atIdx + 1 + matched.displayName.length;
-      textStart = cursor;
-    } else {
-      cursor = atIdx + 1;
-    }
-  }
-
-  if (textStart < text.length) {
-    const tail = text.slice(textStart);
-    if (tail) {
-      blocks.push({ type: "text", text: tail });
-    }
-  }
-
-  return blocks.length > 0 ? blocks : [{ type: "text", text }];
 }
 
 function mapRawMessage(
@@ -646,11 +603,12 @@ function mapRawMessage(
       : typeof m.senderAvatarUrl === "string" && m.senderAvatarUrl.trim()
       ? m.senderAvatarUrl.trim()
       : undefined;
-  const mappedBlocks = recalledAt ? [] : mapRawBlocks(m.content, members);
+  const mappedBlocks = recalledAt ? [] : mapRawBlocks(m.content);
   const rawPlain = String(m.plainText || m.text || "");
   return {
     id,
     clientMessageId: m.clientMessageId ? String(m.clientMessageId) : undefined,
+    ...(m.forwarded === true && !recalledAt && { forwarded: true }),
     conversationId,
     kind,
     senderId,
@@ -669,7 +627,7 @@ function mapRawMessage(
         kind === "system" ? "系统通知" : kind === "bot" ? "Bot" : "成员"
       ),
     senderAvatarUrl: members[senderId]?.avatarUrl || rawAvatar,
-    plainText: sanitizePlainTextMentions(rawPlain, mappedBlocks, members),
+    plainText: recalledAt ? "消息已撤回" : sanitizePlainTextMentions(rawPlain, mappedBlocks, members),
     blocks: mappedBlocks,
     replyToId: recalledAt
       ? undefined
@@ -678,11 +636,13 @@ function mapRawMessage(
       : m.replyToId
       ? String(m.replyToId)
       : undefined,
+    topicId: m.topicId ? String(m.topicId) : undefined,
     threadRootId: m.threadRootId ? String(m.threadRootId) : undefined,
-    threadTitle: m.threadTitle ? String(m.threadTitle) : undefined,
-    threadReplyCount: Number(m.threadReplyCount || m.replyCount || 0),
+    alsoSendToChannel: typeof m.alsoSendToChannel === "boolean" ? m.alsoSendToChannel : undefined,
+    threadTitle: !recalledAt && m.threadTitle ? String(m.threadTitle) : undefined,
+    threadReplyCount: recalledAt ? 0 : Number(m.threadReplyCount || m.replyCount || 0),
     threadLastRepliedAt: m.threadLastRepliedAt ? String(m.threadLastRepliedAt) : undefined,
-    threadPreviewReplies: Array.isArray(m.threadPreviewReplies)
+    threadPreviewReplies: !recalledAt && Array.isArray(m.threadPreviewReplies)
       ? m.threadPreviewReplies
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
           .map((item) => {
@@ -824,6 +784,23 @@ function upsertRawMemberRecord(
   return id;
 }
 
+function isSummaryMessage(conversation: V1Conversation, messages: V1Message[], id: string): boolean {
+  if (conversation.lastMessageId) return conversation.lastMessageId === id;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const tail = messages[index];
+    if (!tail.hiddenByCurrentUser) return tail.id === id && (!conversation.lastMessageAt || conversation.lastMessageAt === tail.createdAt);
+  }
+  return false;
+}
+
+function summaryFromLatestEdit(conversation: V1Conversation, messages: V1Message[]): V1Conversation {
+  const tail = messages.at(-1);
+  if ((!tail?.editedAt && !tail?.editedLocally) || tail.recalledAt || tail.hiddenByCurrentUser ||
+      !isSummaryMessage(conversation, messages, tail.id)) return conversation;
+  const lastMessageText = formatConversationPreviewText(tail.plainText);
+  return lastMessageText === conversation.lastMessageText ? conversation : { ...conversation, lastMessageText };
+}
+
 function backfillMemberFromMessage(
   target: Record<string, V1User>,
   msg: V1Message
@@ -882,6 +859,54 @@ function splitConversationAvatar(
     }
   }
   return {};
+}
+
+// Snapshot, conversation and message events all carry the same viewer-specific
+// conversation. The message author (especially a system notice) is not its peer.
+function conversationMetadata(
+  raw: Record<string, unknown>,
+  members: Record<string, V1User>,
+  currentUserId?: string,
+  previous?: V1Conversation,
+  pendingNotification = false,
+) {
+  const type = raw.kind || raw.type || previous?.kind;
+  const kind: V1Conversation["kind"] = type === "saved" || type === "direct" ? type : "group";
+  const listed = Array.isArray(raw.members)
+    ? raw.members.map((member) => upsertRawMemberRecord(members, member)).filter(Boolean)
+    : Array.isArray(raw.memberIds) ? raw.memberIds.map(String).filter(Boolean) : undefined;
+  const otherId = kind === "direct" && raw.otherMember && typeof raw.otherMember === "object"
+    ? upsertRawMemberRecord(members, raw.otherMember as Record<string, unknown>) : undefined;
+  const memberIds = !listed?.length && otherId && otherId !== currentUserId
+    ? [currentUserId, otherId].filter((id): id is string => Boolean(id))
+    : listed ? [...new Set(listed)] : previous?.memberIds ?? [];
+  const peerId = kind === "direct" ? memberIds.find((id) => id !== currentUserId) : undefined;
+  const peer = peerId ? members[peerId] : undefined;
+  const title = kind === "saved" ? "我的收藏" : String(
+    raw.displayTitle || peer?.remark || raw.title || raw.name || peer?.displayName || previous?.title || "未命名对话"
+  );
+  const hasAvatar = "avatarEmoji" in raw || "avatarUrl" in raw || "avatar" in raw;
+  const avatar = kind === "direct" || hasAvatar
+    ? splitConversationAvatar(kind, raw, members, memberIds, currentUserId) : {};
+  const keepAvatar = !hasAvatar && !avatar.avatarUrl && kind === previous?.kind;
+  const capabilities = raw.capabilities && typeof raw.capabilities === "object"
+    ? raw.capabilities as Record<string, unknown> : undefined;
+  return {
+    kind, title, memberIds,
+    avatarUrl: keepAvatar ? previous.avatarUrl : avatar.avatarUrl,
+    avatarEmoji: keepAvatar ? previous.avatarEmoji : avatar.avatarEmoji,
+    peerLastReadAt: typeof raw.peerLastReadAt === "string" && raw.peerLastReadAt.trim()
+      ? raw.peerLastReadAt.trim() : previous?.peerLastReadAt,
+    notificationLevel: pendingNotification ? previous?.notificationLevel
+      : parseNotificationLevel(raw.notificationLevel) ?? previous?.notificationLevel,
+    myGroupRole: typeof raw.myGroupRole === "string" && raw.myGroupRole ? raw.myGroupRole : previous?.myGroupRole,
+    capabilities: capabilities ? {
+      canEditGroup: Boolean(capabilities.canEditGroup),
+      canInviteMembers: Boolean(capabilities.canInviteMembers),
+      canRemoveMembers: Boolean(capabilities.canRemoveMembers),
+      canPin: Boolean(capabilities.canPin),
+    } : previous?.capabilities,
+  };
 }
 
 export function parseRawSystemAnnouncement(rawAnn: unknown): SystemAnnouncementDTO | null {
@@ -961,32 +986,8 @@ export function parseBootstrapPayload(raw: Record<string, unknown>) {
     const id = String(c.id || "");
     if (!id) continue;
     conversationOrder.push(id);
-    const rawType = String(c.kind || c.type || "group");
-    const kind: V1Conversation["kind"] =
-      rawType === "saved" ? "saved" : rawType === "direct" ? "direct" : "group";
+    const metadata = conversationMetadata(c, members, currentUser?.id);
     const lastMsg = (c.lastMessage || {}) as Record<string, unknown>;
-    if (c.otherMember && typeof c.otherMember === "object") {
-      upsertRawMemberRecord(members, c.otherMember as Record<string, unknown>);
-    }
-    const rawMemberList = Array.isArray(c.members)
-      ? (c.members as Array<Record<string, unknown>>).map((item) =>
-          upsertRawMemberRecord(members, item)
-        )
-      : Array.isArray(c.memberIds)
-      ? c.memberIds.map(String)
-      : [];
-    const cleanedMemberIds = rawMemberList.filter(Boolean);
-    const resolvedAvatar = splitConversationAvatar(
-      kind,
-      c,
-      members,
-      cleanedMemberIds,
-      currentUser?.id
-    );
-    const peerLastReadAt =
-      typeof c.peerLastReadAt === "string" && c.peerLastReadAt.trim()
-        ? c.peerLastReadAt.trim()
-        : undefined;
     const rawLastText = c.lastMessagePlainText
       ? String(c.lastMessagePlainText)
       : c.lastMessageText
@@ -1020,21 +1021,12 @@ export function parseBootstrapPayload(raw: Record<string, unknown>) {
         : rawLastSenderName
         ? sanitizePublicMemberLabel(rawLastSenderName, "成员")
         : undefined;
-    const notificationLevel = parseNotificationLevel(c.notificationLevel);
-
     conversations[id] = {
       id,
-      kind,
-      title:
-        kind === "saved"
-          ? "我的收藏"
-          : String(c.displayTitle || c.title || c.name || "未命名对话"),
-      avatarUrl: resolvedAvatar.avatarUrl,
-      avatarEmoji: resolvedAvatar.avatarEmoji,
+      ...metadata,
       ...readConversationUnread(c),
-      mentionCount: Number(c.mentionCount || 0),
       pinnedMessageIds: Array.isArray(c.pinnedMessageIds) ? c.pinnedMessageIds.map(String) : [],
-      memberIds: cleanedMemberIds,
+      lastMessageId: String(c.lastMessageId || lastMsg.id || "") || undefined,
       lastMessageText: rawLastText !== undefined ? formatConversationPreviewText(rawLastText) : undefined,
       lastMessageAt: c.lastMessageAt
         ? String(c.lastMessageAt)
@@ -1043,30 +1035,17 @@ export function parseBootstrapPayload(raw: Record<string, unknown>) {
         : undefined,
       lastMessageSenderId: rawLastSenderId,
       lastMessageSenderName: resolvedLastSenderName,
-      notificationLevel,
-      peerLastReadAt,
-      ...(typeof c.myGroupRole === "string" && c.myGroupRole ? { myGroupRole: c.myGroupRole } : {}),
-      ...(c.capabilities && typeof c.capabilities === "object"
-        ? {
-            capabilities: {
-              canEditGroup: Boolean((c.capabilities as Record<string, unknown>).canEditGroup),
-              canInviteMembers: Boolean((c.capabilities as Record<string, unknown>).canInviteMembers),
-              canRemoveMembers: Boolean((c.capabilities as Record<string, unknown>).canRemoveMembers),
-              canPin: Boolean((c.capabilities as Record<string, unknown>).canPin),
-            },
-          }
-        : {}),
     };
     const rawMsgs = Array.isArray(c.latestMessages)
       ? c.latestMessages
       : Array.isArray(c.messages)
       ? c.messages
       : [];
-    messagesByConv[id] = rawMsgs.map((msg) => {
+    messagesByConv[id] = rawMsgs.filter((msg) => msg && (!msg.conversationId || msg.conversationId === id)).map((msg) => {
       const mapped = mapRawMessage(id, msg as Record<string, unknown>, members, {
         currentUserId: currentUser?.id,
-        convKind: kind,
-        peerLastReadAt,
+        convKind: metadata.kind,
+        peerLastReadAt: metadata.peerLastReadAt,
       });
       backfillMemberFromMessage(members, mapped);
       return mapped;
@@ -1102,180 +1081,403 @@ export function parseBootstrapPayload(raw: Record<string, unknown>) {
   };
 }
 
-const BOOTSTRAP_SHELL_CACHE_KEY = "duallane:v1:shell-snapshot:v1";
+const LAST_CONVERSATION_KEY = "duallane:v1:last-conversation:v2";
+const LEGACY_SHELL_KEY = "duallane:v1:shell-snapshot:v1";
 
-interface BootstrapShellSnapshot {
-  version: 1;
-  savedAt: number;
-  currentUser: V1User;
-  quotaUsedBytes: number;
-  quotaLimitBytes: number;
-  members: Record<string, V1User>;
-  conversations: Record<string, V1Conversation>;
-  conversationOrder: string[];
-  pinnedConversationIds: string[];
-  userPreferences: Record<string, unknown>;
-  activeConversationId: string | null;
-  activeMessages: V1Message[];
-  cachedMessagesByConv?: Record<string, V1Message[]>;
-}
-
-function getSafeBrowserStorage(): Storage | null {
+// Only resume navigation after the server confirms both identity and membership.
+// A browser snapshot cannot authorize access to cached messages or attachments.
+function lastConversationFor(userId: string): string | null {
   try {
-    if (typeof window === "undefined") return null;
     const storage = window.localStorage;
-    if (!storage || typeof storage.getItem !== "function") return null;
-    return storage;
-  } catch {
-    return null;
-  }
-}
-
-function loadBootstrapShellCache(): BootstrapShellSnapshot | null {
-  const storage = getSafeBrowserStorage();
-  if (!storage) return null;
-  try {
-    const raw = storage.getItem(BOOTSTRAP_SHELL_CACHE_KEY);
+    const raw = storage.getItem(LAST_CONVERSATION_KEY) || storage.getItem(LEGACY_SHELL_KEY);
+    storage.removeItem(LEGACY_SHELL_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<BootstrapShellSnapshot>;
-    if (
-      parsed.version !== 1 ||
-      !parsed.currentUser?.id ||
-      !parsed.conversations ||
-      typeof parsed.conversations !== "object" ||
-      !Array.isArray(parsed.conversationOrder)
-    ) {
-      return null;
-    }
-    return {
-      version: 1,
-      savedAt: Number(parsed.savedAt || 0),
-      currentUser: parsed.currentUser,
-      quotaUsedBytes: Number(parsed.quotaUsedBytes || 0),
-      quotaLimitBytes: Number(parsed.quotaLimitBytes || 512 * 1024 * 1024),
-      members: parsed.members && typeof parsed.members === "object" ? parsed.members : {},
-      conversations: parsed.conversations,
-      conversationOrder: parsed.conversationOrder,
-      pinnedConversationIds: Array.isArray(parsed.pinnedConversationIds)
-        ? parsed.pinnedConversationIds
-        : [],
-      userPreferences:
-        parsed.userPreferences && typeof parsed.userPreferences === "object"
-          ? parsed.userPreferences
-          : {},
-      activeConversationId: parsed.activeConversationId ?? null,
-      activeMessages: Array.isArray(parsed.activeMessages) ? parsed.activeMessages : [],
-      cachedMessagesByConv:
-        parsed.cachedMessagesByConv && typeof parsed.cachedMessagesByConv === "object"
-          ? parsed.cachedMessagesByConv
-          : undefined,
+    const saved = JSON.parse(raw) as {
+      userId?: string;
+      currentUser?: { id?: string };
+      activeConversationId?: string;
     };
+    if ((saved.userId ?? saved.currentUser?.id) !== userId) return null;
+    return typeof saved.activeConversationId === "string" ? saved.activeConversationId : null;
   } catch {
     return null;
   }
 }
 
-function saveBootstrapShellCache(state: {
-  currentUser: V1User | null;
-  boundEmail: string;
-  systemAnnouncement: SystemAnnouncementDTO | null;
-  dismissedAnnouncementKey: string | null;
-  quotaUsedBytes: number;
-  quotaLimitBytes: number;
-  members: Record<string, V1User>;
-  conversations: Record<string, V1Conversation>;
-  conversationOrder: string[];
-  pinnedConversationIds: string[];
-  userPreferences: Record<string, unknown>;
-  activeConversationId: string | null;
-  messagesByConv: Record<string, V1Message[]>;
-}): void {
-  if (!state.currentUser) return;
-  const storage = getSafeBrowserStorage();
-  if (!storage) return;
+function rememberConversation(state?: WorkspaceState) {
+  if (state?.isPreviewMode || typeof window === "undefined") return;
   try {
-    const cappedOrder = state.conversationOrder.slice(0, 100);
-    const cappedConversations: Record<string, V1Conversation> = {};
-    for (const id of cappedOrder) {
-      if (state.conversations[id]) {
-        cappedConversations[id] = state.conversations[id];
-      }
+    const storage = window.localStorage;
+    storage.removeItem(LEGACY_SHELL_KEY);
+    if (state?.currentUser && state.activeConversationId) {
+      storage.setItem(LAST_CONVERSATION_KEY, JSON.stringify({
+        userId: state.currentUser.id,
+        activeConversationId: state.activeConversationId,
+      }));
+    } else {
+      storage.removeItem(LAST_CONVERSATION_KEY);
     }
-    const activeId =
-      state.activeConversationId && cappedConversations[state.activeConversationId]
-        ? state.activeConversationId
-        : cappedOrder[0] || null;
-    const activeMessages = activeId ? (state.messagesByConv[activeId] || []).slice(-30) : [];
-    const cachedMessagesByConv: Record<string, V1Message[]> = {};
-    for (const cid of cappedOrder.slice(0, 8)) {
-      const list = state.messagesByConv[cid];
-      if (list && list.length > 0) {
-        cachedMessagesByConv[cid] = list.slice(-25);
-      }
-    }
-    const payload: BootstrapShellSnapshot = {
-      version: 1,
-      savedAt: Date.now(),
-      currentUser: state.currentUser,
-      quotaUsedBytes: state.quotaUsedBytes,
-      quotaLimitBytes: state.quotaLimitBytes,
-      members: state.members,
-      conversations: cappedConversations,
-      conversationOrder: cappedOrder,
-      pinnedConversationIds: state.pinnedConversationIds,
-      userPreferences: state.userPreferences,
-      activeConversationId: activeId,
-      activeMessages,
-      cachedMessagesByConv,
-    };
-    storage.setItem(BOOTSTRAP_SHELL_CACHE_KEY, JSON.stringify(payload));
   } catch {
-    // Ignore storage quota errors
+    // Navigation also works in private browsing.
   }
 }
 
-function clearBootstrapShellCache(): void {
-  const storage = getSafeBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.removeItem(BOOTSTRAP_SHELL_CACHE_KEY);
-  } catch {
-    // Ignore
-  }
+function visibleEntries<T>(entries: Record<string, T>, conversations: Record<string, V1Conversation>) {
+  return Object.fromEntries(Object.entries(entries).filter(([id]) => Object.hasOwn(conversations, id)));
+}
+
+function newWorkspaceSession(sessionEpoch: number) {
+  return {
+    sessionEpoch,
+    isPreviewMode: false,
+    hasMoreBeforeByConv: {},
+    loadingOlderByConv: {},
+    authStatus: "checking",
+    workspaceAvailability: "checking",
+    workspaceStatusMessage: null,
+    logoutWarning: null,
+    connectionStatus: "connected",
+    currentUser: null,
+    boundEmail: "",
+    systemAnnouncement: null,
+    dismissedAnnouncementKey: null,
+    quotaUsedBytes: 0,
+    quotaLimitBytes: 512 * 1024 * 1024,
+    conversations: {},
+    conversationOrder: [],
+    pinnedConversationIds: [],
+    userPreferences: {},
+    messagesByConv: {},
+    cardRevisions: {},
+    members: {},
+    activeConversationId: null,
+    conversationEntry: null,
+    liveIncomingIdsByConv: {},
+    highlightedMessageId: null,
+    historyTarget: null,
+    historyGapsByConv: {},
+    threadsByRootId: {},
+    recalledMessageIds: new Map<string, string>(),
+    drafts: {},
+    scrollTops: {},
+    typingByConv: {},
+    recalledDrafts: {},
+  } satisfies Partial<WorkspaceState>;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
+  function applyMessageRecall(
+    messageId: string, conversationId: string, at: string, raw: Record<string, unknown>,
+    projection: Record<string, unknown> = {},
+  ) {
+    const state = get();
+    const rows = state.messagesByConv[conversationId] || [];
+    const target = rows.find((row) => row.id === messageId);
+    const rootId = typeof raw.threadRootId === "string" ? raw.threadRootId : target?.threadRootId;
+    const next = projectRecall(state, conversationId, messageId, at, rootId);
+    const conversation = state.conversations[conversationId];
+    const summary = conversation && recallMatchesSummary(conversation, rows, projection, messageId);
+    const senderId = target?.senderId || String(raw.authorId || raw.senderId ||
+      (summary && conversation.lastMessageSenderId) || "");
+    const senderName = target?.senderName || state.members[senderId]?.displayName ||
+      (summary && conversation.lastMessageSenderName);
+    const preview = senderId && senderId === state.currentUser?.id
+      ? "你撤回了一条消息" : senderName ? senderName + " 撤回了一条消息" : "消息已撤回";
+    const first = next.recalledMessageIds !== state.recalledMessageIds;
+    if (first) {
+      discardUnavailableMedia((file) => sourceRecalled(next.recalledMessageIds, file.sourceMessageId, file.threadRootId));
+    }
+    if (!conversation) {
+      if (first) set(next);
+      return;
+    }
+    const live = state.liveIncomingIdsByConv[conversationId] || [];
+    const wasUnread = first && (live.includes(messageId) || conversation.firstUnreadMessageId === messageId ||
+      (target && unreadMessage(target, state.currentUser?.id) && target.creationSeq !== undefined &&
+        conversation.lastReadSeq !== undefined && target.creationSeq > conversation.lastReadSeq));
+    const unread = readConversationUnread(projection, conversation, {
+      unreadDelta: wasUnread ? -1 : 0,
+      mentionDelta: wasUnread && target && messageMentionsCurrentUser(target, state.currentUser?.id, conversation.kind === "group") ? -1 : 0,
+    });
+    const remaining = remainingLiveIds(live, rows, conversation, unread).filter((id) => id !== messageId);
+    if (!unread.unreadCount || unread.firstUnreadMessageId === messageId) unread.firstUnreadMessageId = remaining[0] ?? null;
+    set({
+      ...next,
+      liveIncomingIdsByConv: live.length === remaining.length ? state.liveIncomingIdsByConv
+        : { ...state.liveIncomingIdsByConv, [conversationId]: remaining },
+      conversations: { ...state.conversations, [conversationId]: {
+        ...conversation, ...unread,
+        ...(summary ? {
+          lastMessageId: messageId, lastMessageText: preview,
+          lastMessageSenderId: undefined, lastMessageSenderName: undefined,
+        } : {}),
+      } },
+    });
+  }
+
+  function mapHistory(state: WorkspaceState, conversationId: string, rows: Array<Record<string, unknown>>) {
+    const conv = state.conversations[conversationId];
+    const members = { ...state.members };
+    const messages = rows.map((raw) => {
+      const message = mapRawMessage(conversationId, raw, members, {
+        currentUserId: state.currentUser?.id,
+        convKind: conv?.kind,
+        peerLastReadAt: conv?.peerLastReadAt,
+      });
+      backfillMemberFromMessage(members, message);
+      return redactRecalled(message, state.recalledMessageIds);
+    });
+    return { messages, members };
+  }
+
+  async function readHistoryWindow(
+    conversationId: string,
+    cursor: { target: HistoryTarget } | { after: string },
+  ) {
+    const initial = get();
+    const target = "target" in cursor ? cursor.target : null;
+    const after = "after" in cursor ? cursor.after : undefined;
+    if (!initial.conversations[conversationId] || initial.isPreviewMode) return false;
+    try {
+      const res = await apiV1.listMessages(conversationId, target
+        ? { around: target.messageId, limit: 80 }
+        : { after, limit: 60 });
+      const snap = get();
+      const gaps = snap.historyGapsByConv[conversationId] || [];
+      if (snap.sessionEpoch !== initial.sessionEpoch || snap.activeConversationId !== conversationId ||
+        !snap.conversations[conversationId] || !Array.isArray(res.messages) || !res.messages.length ||
+        (target && snap.historyTarget !== target) || (after && !gaps.includes(after))) return false;
+      const current = snap.messagesByConv[conversationId] || [];
+      const page = mapHistory(snap, conversationId, res.messages);
+      const merged = addHistoryPage(current, gaps, page.messages, after);
+      if (target && !merged.messages.some((m) => m.id === target.messageId && !m.hiddenByCurrentUser)) return false;
+      if (after && merged.gaps.includes(after)) return false;
+      set({
+        members: page.members,
+        messagesByConv: { ...snap.messagesByConv, [conversationId]: merged.messages },
+        historyGapsByConv: { ...snap.historyGapsByConv, [conversationId]: merged.gaps },
+        ...(target && {
+          historyTarget: { ...target, state: "located" as const },
+          hasMoreBeforeByConv: { ...snap.hasMoreBeforeByConv, [conversationId]: true },
+        }),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   const historyRequests = new Map<string, object>();
+  const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const readRequests = new Map<
     string,
     { token: object; queuedMessageId?: string; retryTimer?: ReturnType<typeof setTimeout> }
   >();
+  const notificationWrites = new Map<string, {
+    confirmed?: ConversationNotificationLevel;
+    submitted: ConversationNotificationLevel;
+    desired: ConversationNotificationLevel;
+    done: Promise<void>;
+  }>();
 
-  const applyReadProjection = (conversationId: string, raw: Record<string, unknown>) => {
+  function showNotificationLevel(id: string, level: ConversationNotificationLevel | undefined) {
+    set((s) => {
+      const conversation = s.conversations[id];
+      if (!conversation || conversation.notificationLevel === level) return s;
+      return { conversations: { ...s.conversations, [id]: { ...conversation, notificationLevel: level } } };
+    });
+  }
+
+  let bootstrapRevision = 0;
+  let signOutTarget: string | undefined;
+  let groupAvatarSession = new AbortController();
+
+  const revokedConversations = new Set<string>();
+  const pinWrites = createPinWrites<V1Conversation>(get, set, apiV1, (text) => useEmoteStore.getState().showToast(text));
+
+  function pruneRemovedConversations(conversations: Record<string, V1Conversation>) {
+    const state = get();
+    const removed = new Set(Object.keys(state.conversations).filter((id) => !Object.hasOwn(conversations, id)));
+    if (!removed.size) return;
+    const removedMessages = new Set<string>();
+    for (const id of removed) {
+      revokedConversations.add(id);
+      pinWrites.forget(id);
+      clearTimeout(readRequests.get(id)?.retryTimer);
+      readRequests.delete(id);
+      notificationWrites.delete(id);
+      historyRequests.delete(id);
+      clearTimeout(typingTimers.get(id));
+      typingTimers.delete(id);
+      for (const message of state.messagesByConv[id] || []) removedMessages.add(message.id);
+      if (state.currentUser && !state.isPreviewMode) void forgetWorkspaceConversation(state.currentUser.id, id);
+    }
+    const activeRemoved = !!state.activeConversationId && removed.has(state.activeConversationId);
+    const ui = useLaneStore.getState();
+    if (activeRemoved || (ui.inspectorFile?.conversationId && removed.has(ui.inspectorFile.conversationId))) {
+      ui.closeInspector();
+      useLaneStore.setState({ inspectorFile: null, pendingMention: null });
+    }
+    if (ui.lightboxItems.some((item) => item.conversationId && removed.has(item.conversationId))) {
+      useLaneStore.setState({ lightboxOpen: false, lightboxItems: [], lightboxIndex: 0 });
+    }
+    if (ui.searchConversationId && removed.has(ui.searchConversationId)) ui.setSearchOpen(false);
+    if (activeRemoved && ui.activeLane === "workspace") ui.setMobileView("list");
+    set({
+      conversations,
+      conversationOrder: state.conversationOrder.filter((id) => !removed.has(id)),
+      ...visiblePreferences(state, conversations),
+      drafts: visibleEntries(state.drafts, conversations),
+      scrollTops: visibleEntries(state.scrollTops, conversations),
+      messagesByConv: visibleEntries(state.messagesByConv, conversations),
+      historyGapsByConv: visibleEntries(state.historyGapsByConv, conversations),
+      hasMoreBeforeByConv: visibleEntries(state.hasMoreBeforeByConv, conversations),
+      loadingOlderByConv: visibleEntries(state.loadingOlderByConv, conversations),
+      liveIncomingIdsByConv: visibleEntries(state.liveIncomingIdsByConv, conversations),
+      typingByConv: visibleEntries(state.typingByConv, conversations),
+      threadsByRootId: Object.fromEntries(Object.entries(state.threadsByRootId).filter(([id, thread]) =>
+        !removedMessages.has(id) && !thread.replies.some((reply) => removed.has(reply.conversationId)))),
+      recalledDrafts: Object.fromEntries(Object.entries(state.recalledDrafts).filter(([id]) => !removedMessages.has(id))),
+      ...(activeRemoved ? { activeConversationId: null, conversationEntry: null } : {}),
+      ...(state.historyTarget && removed.has(state.historyTarget.conversationId)
+        ? { historyTarget: null, highlightedMessageId: null } : {}),
+    });
+    if (activeRemoved) rememberConversation(get());
+  }
+
+  function removeConversation(id: string) {
+    ++bootstrapRevision;
+    if (!get().conversations[id]) {
+      // Removal can beat the join snapshot. A late creation or system row
+      // must still wait for an authoritative rejoin before becoming visible.
+      revokedConversations.add(id);
+      return;
+    }
+    const conversations = { ...get().conversations };
+    delete conversations[id];
+    pruneRemovedConversations(conversations);
+  }
+
+  function resetWorkspaceSession() {
+    revokedConversations.clear();
+    pinWrites.reset();
+    signOutTarget = undefined;
+    groupAvatarSession.abort();
+    groupAvatarSession = new AbortController();
+    teardownWorkspaceSocket();
+    historyRequests.clear();
+    for (const timer of typingTimers.values()) clearTimeout(timer);
+    typingTimers.clear();
+    for (const entry of readRequests.values()) clearTimeout(entry.retryTimer);
+    readRequests.clear();
+    notificationWrites.clear();
+    useEmoteStore.getState().resetSession();
+    const ui = useLaneStore.getState();
+    useLaneStore.setState({
+      inspectorOpen: false,
+      inspectorThreadRootId: null,
+      inspectorReplyId: null,
+      inspectorFile: null,
+      contactsOpen: false,
+      pendingMention: null,
+      profileModalUserId: null,
+      settingsOpen: false,
+      adminConsoleOpen: false,
+      ...(ui.activeLane === "workspace" ? {
+        searchOpen: false,
+        searchConversationId: null,
+        lightboxOpen: false,
+        lightboxItems: [],
+        lightboxIndex: 0,
+      } : {}),
+    });
+    return newWorkspaceSession(get().sessionEpoch + 1);
+  }
+
+  function endWorkspaceSession(availability: WorkspaceAvailability, message: string | null = null) {
+    rememberConversation();
+    set({
+      ...resetWorkspaceSession(),
+      authStatus: "unauthenticated",
+      workspaceAvailability: availability,
+      workspaceStatusMessage: message,
+    });
+  }
+
+  async function confirmLogout(userId: string, retry: boolean) {
+    const revision = bootstrapRevision;
+    const { sessionEpoch } = get();
+    const isCurrent = () => revision === bootstrapRevision && sessionEpoch === get().sessionEpoch &&
+      !get().currentUser && signOutTarget === userId;
+    try {
+      if (retry) {
+        set({ logoutWarning: "retrying" });
+        // Another tab can replace the shared cookie while our request is offline.
+        // Verify ownership without hydrating that account or showing its contents.
+        const { currentUser } = parseBootstrapPayload(await apiV1.getBootstrap());
+        if (!isCurrent()) return;
+        if (currentUser?.id !== userId) {
+          signOutTarget = undefined;
+          set({ logoutWarning: currentUser ? "accountChanged" : null });
+          return;
+        }
+      }
+      await apiV1.logout(userId);
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (!(err instanceof ApiClientError && err.status === 401)) {
+        set({ logoutWarning: "unconfirmed" });
+        return;
+      }
+    }
+    if (isCurrent()) {
+      signOutTarget = undefined;
+      set({ logoutWarning: null });
+    }
+  }
+
+  const applyReadProjection = (
+    conversationId: string, raw: Record<string, unknown>, atRequest?: WorkspaceState,
+  ) => {
     set((state) => {
       const conversation = state.conversations[conversationId];
-      if (!conversation || (typeof raw.lastReadSeq === "number" &&
-        raw.lastReadSeq < (conversation.lastReadSeq ?? -1))) return state;
+      if (!conversation || !unreadProjection(raw, conversation)) return state;
 
       const messages = state.messagesByConv[conversationId] || [];
       const marker = typeof raw.lastReadMessageId === "string" ? raw.lastReadMessageId : null;
+      const before = atRequest?.conversations[conversationId];
+      // A newer viewer projection may already have confirmed this write
+      // and counted messages outside the loaded window.
+      if (before && (typeof raw.lastReadSeq === "number"
+        ? before.lastReadSeq !== raw.lastReadSeq && conversation.lastReadSeq === raw.lastReadSeq
+        : marker && before.lastReadMessageId !== marker && conversation.lastReadMessageId === marker)) return state;
       const markerIndex = marker ? messages.findIndex((message) => message.id === marker) : -1;
       const live = state.liveIncomingIdsByConv[conversationId] || [];
       const readTime = typeof raw.readAt === "string" ? Date.parse(raw.readAt) : NaN;
-      const knownUnread = new Set(messages.filter((message, index) => {
+      const knownUnread = new Map(messages.filter((message, index) => {
         if (!unreadMessage(message, state.currentUser?.id)) return false;
         if (typeof raw.lastReadSeq === "number" && message.creationSeq !== undefined) {
           return message.creationSeq > raw.lastReadSeq;
         }
         return markerIndex >= 0 ? index > markerIndex : Date.parse(message.createdAt) > readTime;
-      }).map((message) => message.id));
+      }).map((message) => [message.id, message]));
       const remaining = live.filter((id) => knownUnread.has(id));
-      // A newer message can arrive while this HTTP receipt is in flight.
-      const count = Math.max(remaining.length, typeof raw.unreadCount === "number" ? raw.unreadCount : 0);
+      // Only arrivals during an HTTP write can be missing from its snapshot.
+      // A viewer's realtime count already reflects edits and recalls on other devices.
+      const previous = atRequest && new Set(atRequest.liveIncomingIdsByConv[conversationId]);
+      const concurrent = previous ? remaining.filter((id) => !previous.has(id)) : [];
+      const count = typeof raw.unreadCount === "number" ? Math.max(concurrent.length, raw.unreadCount) : remaining.length;
+      const knownMentions = (ids: string[]) => ids.filter((id) => {
+        const row = knownUnread.get(id);
+        return row && messageMentionsCurrentUser(row, state.currentUser?.id, conversation.kind === "group");
+      }).length;
+      const mentions = typeof raw.mentionCount === "number" ? Math.max(knownMentions(concurrent), raw.mentionCount)
+        : count === remaining.length ? knownMentions(remaining) : Math.max(knownMentions(remaining), conversation.mentionCount);
       const nextUnread = readConversationUnread(
         {
           ...raw,
           unreadCount: count,
+          mentionCount: mentions,
           firstUnreadMessageId: raw.firstUnreadMessageId ?? remaining[0] ?? null,
         },
         conversation
@@ -1288,18 +1490,51 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             ...nextUnread,
           },
         },
-        liveIncomingIdsByConv: { ...state.liveIncomingIdsByConv, [conversationId]: remaining },
+        liveIncomingIdsByConv: { ...state.liveIncomingIdsByConv, [conversationId]: nextUnread.unreadCount ? remaining : [] },
       };
     });
   };
+
+  let inviteRevision = 0;
+  let privateRoomAccount: string | undefined;
+
+  function cancelP2PInvite() {
+    ++inviteRevision;
+    if (get().pendingP2PInvite) set({ pendingP2PInvite: null });
+  }
+
+  function resetPrivateRoom() {
+    const { p2pSessionEpoch, p2pMessages } = get();
+    const epoch = p2pSessionEpoch + 1;
+    ++inviteRevision;
+    privateRoomAccount = undefined;
+    queuedP2PFileBytes.clear();
+    const ui = useLaneStore.getState();
+    if (ui.directMatch || (ui.activeLane === "p2p" && ui.searchOpen)) {
+      useLaneStore.setState({ directMatch: null, ...(ui.activeLane === "p2p" && { searchOpen: false }) });
+    }
+    set({ p2pSessionEpoch: epoch, p2pRoom: null, p2pAesKey: null, p2pMessages: [], p2pDraft: "", pendingP2PInvite: null });
+    teardownP2PTransport();
+    const urls = new Set(p2pMessages.flatMap((m) => m.attachment ? [m.attachment.blobUrl] : []));
+    if (useLaneStore.getState().lightboxItems.some((item) => urls.has(item.url))) {
+      useLaneStore.setState({ lightboxOpen: false, lightboxItems: [], lightboxIndex: 0 });
+    }
+    for (const url of urls) URL.revokeObjectURL(url);
+    return epoch;
+  }
 
   const wireP2PSession = (roomId: string, key: CryptoKey) => {
     teardownP2PTransport();
     if (typeof window === "undefined" || typeof WebSocket === "undefined") return;
 
+    // Key object identity changes even if the user leaves and reopens the same invite.
+    const isCurrent = () => get().p2pAesKey === key;
+    let flushing = false;
     const flushQueuedMessages = async (transport: P2PRoomTransport) => {
       const queued = get().p2pMessages.filter((m) => m.isOwn && m.deliveryStatus === "queued");
       for (const item of queued) {
+        if (!isCurrent() || !get().p2pRoom?.remotePeerCount || !transport.isOpen()) return;
+        if (!get().p2pMessages.some((m) => m.id === item.id && m.deliveryStatus === "queued")) continue;
         set((s) => ({
           p2pMessages: s.p2pMessages.map((m) =>
             m.id === item.id ? { ...m, deliveryStatus: "sending" } : m
@@ -1316,7 +1551,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             bytes: queuedFile.bytes,
             caption: queuedFile.caption,
             at: item.createdAt,
-          });
+          }).catch(() => false);
+          if (!isCurrent()) return;
           if (ok) {
             queuedP2PFileBytes.delete(item.id);
           }
@@ -1327,7 +1563,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             body: item.text,
             at: item.createdAt,
             replyToId: item.replyToId,
-          });
+          }).catch(() => false);
+          if (!isCurrent()) return;
         }
         set((s) => ({
           p2pMessages: s.p2pMessages.map((m) =>
@@ -1348,6 +1585,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     const transport = connectP2PRoomTransport(roomId, key, {
       onPresenceChange: (update) => {
+        if (!isCurrent()) return;
         set((s) =>
           s.p2pRoom && s.p2pRoom.roomId === roomId
             ? {
@@ -1361,11 +1599,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               }
             : s
         );
-        if (update.remotePeerCount > 0 && activeP2PTransport) {
-          void flushQueuedMessages(activeP2PTransport);
+        if (update.remotePeerCount > 0 && activeP2PTransport && !flushing) {
+          flushing = true;
+          void flushQueuedMessages(activeP2PTransport).finally(() => { flushing = false; });
         }
       },
       onIncomingChat: (incoming) => {
+        if (!isCurrent()) return;
         set((s) => {
           if (s.p2pMessages.some((m) => m.id === incoming.id)) return s;
           const nextMsg: P2PChatMessage = {
@@ -1387,8 +1627,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         });
       },
       onIncomingFile: (incoming) => {
+        if (!isCurrent() || get().p2pMessages.some((m) => m.id === incoming.id)) {
+          URL.revokeObjectURL(incoming.attachment.blobUrl);
+          return;
+        }
         set((s) => {
-          if (s.p2pMessages.some((m) => m.id === incoming.id)) return s;
           const nextMsg: P2PChatMessage = {
             id: incoming.id,
             senderName: incoming.author,
@@ -1408,6 +1651,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         });
       },
       onDeliveryAck: (messageId) => {
+        if (!isCurrent()) return;
         set((s) => ({
           p2pMessages: s.p2pMessages.map((m) =>
             m.id === messageId ? { ...m, deliveryStatus: "delivered" } : m
@@ -1415,6 +1659,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }));
       },
       onKeyMismatch: () => {
+        if (!isCurrent()) return;
         set((s) => ({
           p2pRoom: s.p2pRoom
             ? {
@@ -1428,7 +1673,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     activeP2PTransport = transport;
   };
 
-  const connectWorkspaceRealtime = (initialCursor: number) => {
+  const connectWorkspaceRealtime = (userId: string, initialCursor: number) => {
     teardownWorkspaceSocket();
     if (
       typeof window === "undefined" ||
@@ -1439,15 +1684,80 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     }
 
     let cursor = Math.max(0, Math.trunc(initialCursor || 0));
+    const epoch = get().sessionEpoch;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = () => !signal.aborted && get().sessionEpoch === epoch &&
+      get().currentUser?.id === userId && !get().isPreviewMode;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    let paused = false;
+    let needsSnapshot = false;
+    let snapshotAttempt = 0;
+    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    const resume = () => {
+      if (!paused || !current() || document.visibilityState === "hidden") return;
+      paused = false;
+      attempts = 0;
+      set({ connectionStatus: "reconnecting" });
+      void reconnect();
+    };
+    const scheduleReconnect = () => {
+      if (!current()) return;
+      if (attempts >= 4) {
+        paused = true;
+        set({ connectionStatus: "offline" });
+        window.addEventListener("online", resume, { signal });
+        document.addEventListener("visibilitychange", resume, { signal });
+        return;
+      }
+      set({ connectionStatus: "reconnecting" });
+      timer = setTimeout(reconnect, 1800 * 2 ** attempts);
+      attempts += 1;
+    };
+    const reconnect = async () => {
+      if (!current() || activeWorkspaceSocket) return;
+      if (needsSnapshot) return get().bootstrapWorkspace();
+      const verified = await confirmWorkspaceReconnect();
+      if (!current() || activeWorkspaceSocket || needsSnapshot) return;
+      if (verified) openSocket();
+      else scheduleReconnect();
+    };
+    const requestSnapshot = () => {
+      needsSnapshot = true;
+      const ws = activeWorkspaceSocket;
+      activeWorkspaceSocket = null;
+      ws?.close();
+      set({ connectionStatus: "reconnecting" });
+      return reconnect();
+    };
+    workspaceReconnect = {
+      controller,
+      refreshIfBehind: (head, missedConversation) => {
+        // Once delivery is stopped the replacement snapshot may legitimately rebase the cursor.
+        if (!current() || needsSnapshot || (head >= cursor && !missedConversation)) return;
+        return requestSnapshot();
+      },
+      trackSnapshot: () => {
+        if (!needsSnapshot) return;
+        clearTimeout(timer);
+        paused = false;
+        const attempt = ++snapshotAttempt;
+        return () => {
+          // Success replaces the controller. A superseding refresh owns any remaining retries.
+          if (attempt === snapshotAttempt && current() && !activeWorkspaceSocket) scheduleReconnect();
+        };
+      },
+    };
     const openSocket = () => {
-      if (get().authStatus !== "authenticated" || get().isPreviewMode) return;
+      if (!current()) return;
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws/workspace`);
       activeWorkspaceSocket = ws;
 
       ws.addEventListener("open", () => {
         if (activeWorkspaceSocket !== ws) return;
-        ws.send(JSON.stringify({ type: "hello", version: 1, lastSeq: cursor }));
+        ws.send(JSON.stringify({ type: "hello", version: 1, lastSeq: cursor, expectedUserId: userId }));
       });
 
       ws.addEventListener("message", (ev) => {
@@ -1459,22 +1769,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           return;
         }
 
+        if (frame.type === "error" && (frame.error as { code?: string } | null)?.code === "auth.required") {
+          get().invalidateWorkspaceSession(false);
+          return;
+        }
+
         if (frame.type === "ready") {
+          attempts = 0;
           // The server sends ready before its replay. Persist only delivered events.
           if (frame.replayCount === 0 && typeof frame.currentSeq === "number" && frame.currentSeq > cursor) {
             cursor = frame.currentSeq;
-            void setWorkspaceSyncCursor(cursor);
+            void setWorkspaceSyncCursor(userId, cursor);
           }
           set({ connectionStatus: "connected" });
           return;
         }
 
         if (frame.type === "sync.required") {
-          if (typeof frame.currentSeq === "number") {
-            cursor = frame.currentSeq;
-            void setWorkspaceSyncCursor(cursor);
-          }
-          void get().bootstrapWorkspace();
+          // The server has stopped delivery. Its advertised head is not a delivered event.
+          void requestSnapshot();
           return;
         }
 
@@ -1484,7 +1797,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           if (seq > 0 && seq <= cursor) return;
           if (seq > cursor) {
             cursor = seq;
-            void setWorkspaceSyncCursor(cursor);
+            void setWorkspaceSyncCursor(userId, cursor);
           }
           get().applyRealtimeEvent(eventObj);
         }
@@ -1493,15 +1806,40 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ws.addEventListener("close", () => {
         if (activeWorkspaceSocket !== ws) return;
         activeWorkspaceSocket = null;
-        if (get().authStatus === "authenticated" && !get().isPreviewMode) {
-          set({ connectionStatus: "reconnecting" });
-          workspaceReconnectTimer = setTimeout(openSocket, 1800);
-        }
+        if (get().authStatus === "authenticated") scheduleReconnect();
       });
     };
 
     openSocket();
   };
+
+  // Schedule one expiry per conversation. Typing updates move the next
+  // deadline, so the timeline does not need a second per-second render timer.
+  function scheduleTypingExpiry(convId: string) {
+    clearTimeout(typingTimers.get(convId));
+    const entries = get().typingByConv[convId];
+    if (!entries?.length) {
+      typingTimers.delete(convId);
+      return;
+    }
+    const next = entries.reduce((time, entry) => Math.min(time, entry.expiresAt), Infinity);
+    const timer = setTimeout(() => {
+      if (typingTimers.get(convId) !== timer) return;
+      const now = Date.now();
+      set((s) => {
+        const list = s.typingByConv[convId];
+        if (!list?.length) return s;
+        const active = list.filter((entry) => entry.expiresAt > now);
+        if (active.length === list.length) return s;
+        const typingByConv = { ...s.typingByConv };
+        if (active.length) typingByConv[convId] = active;
+        else delete typingByConv[convId];
+        return { typingByConv };
+      });
+      scheduleTypingExpiry(convId);
+    }, Math.min(2_147_483_647, Math.max(0, next - Date.now())));
+    typingTimers.set(convId, timer);
+  }
 
   const applyRealtimeEvent = (eventObj: Record<string, unknown>) => {
     const evType = String(eventObj.type || "");
@@ -1509,6 +1847,33 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ? eventObj.payload
       : {}) as Record<string, unknown>;
 
+    const projected = payload.conversation && typeof payload.conversation === "object"
+      ? payload.conversation as Record<string, unknown> : undefined;
+    const message = payload.message && typeof payload.message === "object"
+      ? payload.message as Record<string, unknown> : undefined;
+    const changedId = String(eventObj.conversationId || payload.conversationId || projected?.id || message?.conversationId || "");
+    // Validate the envelope and nested DTOs before looking up a room or
+    // accepting member details. A nested-only replay must respect revocation.
+    if ([payload.conversationId, projected?.id, message?.conversationId,
+      eventObj.targetType === "conversation" ? eventObj.targetId : undefined,
+    ].some((id) => id && id !== changedId)) return;
+    if (evType === "conversation.member_added" || evType === "conversation.member_removed") {
+      const userId = payload.userId || eventObj.targetId;
+      const memberId = (payload.member as Record<string, unknown> | undefined)?.id;
+      if (!changedId || typeof userId !== "string" || !userId ||
+          (eventObj.targetId && eventObj.targetId !== userId) || (memberId && memberId !== userId)) return;
+      if (userId === get().currentUser?.id) {
+        if (evType === "conversation.member_removed") {
+          removeConversation(changedId);
+          return;
+        }
+        if (!get().conversations[changedId]?.memberIds.includes(userId)) {
+          void get().bootstrapWorkspace();
+          return;
+        }
+      }
+    }
+    if (changedId && revokedConversations.has(changedId)) return;
     if (evType === "card.updated") {
       const cardId = typeof payload.cardId === "string" ? payload.cardId : "";
       const revision = payload.revision;
@@ -1578,6 +1943,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           systemAnnouncement: { ...nextAnn, shouldShow },
         };
       });
+      return;
+    }
+
+    if (evType === "conversation.notification_updated") {
+      const viewer = get().currentUser?.id;
+      const recipient = payload.userId || eventObj.targetId || eventObj.actorId;
+      if (!viewer || viewer !== recipient || (eventObj.actorId && eventObj.actorId !== viewer) ||
+        (eventObj.targetType === "user" && eventObj.targetId !== viewer)) return;
+      const summary = (payload.conversation || {}) as Record<string, unknown>;
+      const id = String(summary.id || changedId);
+      const level = parseNotificationLevel(summary.notificationLevel ?? payload.notificationLevel ?? payload.level);
+      if (!level || !id || (changedId && id !== changedId) || !get().conversations[id]) return;
+      const pending = notificationWrites.get(id);
+      if (pending && ((pending.submitted === level && pending.desired !== level) ||
+          (pending.confirmed === level && pending.submitted !== level))) {
+        // The previous confirmation can arrive on either side of the HTTP response.
+        pending.confirmed = level;
+      } else {
+        notificationWrites.delete(id);
+        showNotificationLevel(id, level);
+      }
       return;
     }
 
@@ -1681,82 +2067,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         };
       });
 
-      const cleanupDelay = Math.min(12000, Math.max(250, expiresAt - now + 80));
-      setTimeout(() => {
-        const ts = Date.now();
-        set((s) => {
-          const list = s.typingByConv[convId];
-          if (!list || list.length === 0) return s;
-          const filtered = list.filter((entry) => entry.expiresAt > ts);
-          if (filtered.length === list.length) return s;
-          const nextTyping = { ...s.typingByConv };
-          if (filtered.length === 0) {
-            delete nextTyping[convId];
-          } else {
-            nextTyping[convId] = filtered;
-          }
-          return { typingByConv: nextTyping };
-        });
-      }, cleanupDelay);
+      scheduleTypingExpiry(convId);
       return;
     }
 
     if (evType === "conversation.created" || evType === "conversation.updated") {
-      const c = (payload.conversation || {}) as Record<string, unknown>;
-      const convId = String(c.id || eventObj.conversationId || "");
+      const c = { ...payload, ...projected };
+      const convId = changedId;
       if (!convId) return;
-      const rawType = String(c.kind || c.type || "group");
-      const kind: V1Conversation["kind"] =
-        rawType === "saved" ? "saved" : rawType === "direct" ? "direct" : "group";
       set((s) => {
         const exists = Boolean(s.conversations[convId]);
         const prev = s.conversations[convId];
         const nextMembers = { ...s.members };
-        if (c.otherMember && typeof c.otherMember === "object") {
-          upsertRawMemberRecord(nextMembers, c.otherMember as Record<string, unknown>);
-        }
-        const parsedMemberIds = Array.isArray(c.members)
-          ? (c.members as Array<Record<string, unknown>>)
-              .map((m) => upsertRawMemberRecord(nextMembers, m))
-              .filter(Boolean)
-          : Array.isArray(c.memberIds)
-          ? c.memberIds.map(String).filter(Boolean)
-          : prev?.memberIds || [];
-        const hasExplicitAvatarKey =
-          "avatarEmoji" in c || "avatarEmoji" in payload || "avatarUrl" in c;
-        const parsedAvatar = splitConversationAvatar(
-          kind,
-          {
-            ...c,
-            ...(payload.avatarEmoji !== undefined ? { avatarEmoji: payload.avatarEmoji } : {}),
-          },
-          nextMembers,
-          parsedMemberIds,
-          s.currentUser?.id
-        );
-        const peerLastReadAt =
-          typeof c.peerLastReadAt === "string" && c.peerLastReadAt.trim()
-            ? c.peerLastReadAt.trim()
-            : prev?.peerLastReadAt;
+        const metadata = conversationMetadata(c, nextMembers, s.currentUser?.id, prev, notificationWrites.has(convId));
+        const { kind, peerLastReadAt } = metadata;
         const nextConv: V1Conversation = {
           id: convId,
-          kind,
-          title:
-            kind === "saved"
-              ? "我的收藏"
-              : String(
-                  c.displayTitle ||
-                    c.title ||
-                    payload.title ||
-                    prev?.title ||
-                    "未命名对话"
-                ),
-          avatarUrl: hasExplicitAvatarKey ? parsedAvatar.avatarUrl : prev?.avatarUrl,
-          avatarEmoji: hasExplicitAvatarKey ? parsedAvatar.avatarEmoji : prev?.avatarEmoji,
+          ...metadata,
           ...readConversationUnread(c, prev),
-          mentionCount: prev?.mentionCount || 0,
           pinnedMessageIds: prev?.pinnedMessageIds || [],
-          memberIds: parsedMemberIds,
+          lastMessageId: c.lastMessageId ? String(c.lastMessageId) : prev?.lastMessageId,
           lastMessageText: c.lastMessagePlainText
             ? formatConversationPreviewText(String(c.lastMessagePlainText))
             : prev?.lastMessageText,
@@ -1769,17 +2099,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           lastMessageSenderName: c.lastMessageSenderName
             ? sanitizePublicMemberLabel(String(c.lastMessageSenderName), "成员")
             : prev?.lastMessageSenderName,
-          notificationLevel:
-            parseNotificationLevel(c.notificationLevel) ??
-            parseNotificationLevel(payload.notificationLevel) ??
-            prev?.notificationLevel,
-          peerLastReadAt,
         };
 
         let nextMessagesByConv = s.messagesByConv;
         if (Array.isArray(c.latestMessages) && c.latestMessages.length > 0) {
           const incoming = (c.latestMessages as Array<Record<string, unknown>>)
-            .filter((m) => Boolean(m && m.id))
+            .filter((m) => m?.id && (!m.conversationId || m.conversationId === convId))
             .map((m) => {
               const mappedMsg = mapRawMessage(convId, m, nextMembers, {
                 currentUserId: s.currentUser?.id,
@@ -1787,40 +2112,62 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 peerLastReadAt,
               });
               backfillMemberFromMessage(nextMembers, mappedMsg);
-              return mappedMsg;
+              return redactRecalled(mappedMsg, s.recalledMessageIds);
             });
           const existing = s.messagesByConv[convId] || [];
           if (existing.length === 0) {
             nextMessagesByConv = { ...s.messagesByConv, [convId]: incoming };
           } else {
-            const merged = [...existing];
+            let merged = [...existing];
             for (const msg of incoming) {
               const idx = merged.findIndex(
                 (item) =>
                   item.id === msg.id ||
-                  (msg.clientMessageId && item.clientMessageId === msg.clientMessageId)
+                  (msg.clientMessageId && item.senderId === msg.senderId && item.clientMessageId === msg.clientMessageId)
               );
               if (idx >= 0) {
+                const prior = merged[idx];
+                if (prior.hiddenByCurrentUser || prior.recalledAt) continue;
                 const resolvedStatus =
                   s.currentUser?.id && msg.senderId === s.currentUser.id
                     ? computeOwnMessageStatus(kind, peerLastReadAt, msg.createdAt)
                     : ("read" as const);
-                merged[idx] = { ...msg, status: resolvedStatus };
+                merged[idx] = {
+                  ...withNewerEdit(msg, prior), status: resolvedStatus, creationSeq: msg.creationSeq ?? prior.creationSeq,
+                  ...(prior.forwarded && !msg.recalledAt && { forwarded: true }),
+                };
               } else {
-                merged.push(msg);
+                merged = insertReceivedMessage(merged, msg);
               }
             }
             nextMessagesByConv = { ...s.messagesByConv, [convId]: merged };
           }
+          // Go's event projection has latestMessages but no lastMessageId.
+          // Do not wait for an already-present message to be delivered again.
+          const tail = nextMessagesByConv[convId]?.at(-1);
+          if (tail && !tail.hiddenByCurrentUser && !c.lastMessageId &&
+              (!nextConv.lastMessageAt || nextConv.lastMessageId === tail.id ||
+                Date.parse(tail.createdAt) >= Date.parse(nextConv.lastMessageAt))) {
+            nextConv.lastMessageId = tail.id;
+            nextConv.lastMessageText = formatConversationPreviewText(tail.plainText);
+            nextConv.lastMessageAt = tail.createdAt;
+            nextConv.lastMessageSenderId = tail.senderId;
+            nextConv.lastMessageSenderName = tail.senderName;
+          }
         }
 
+        const live = s.liveIncomingIdsByConv[convId] || [];
+        const remaining = remainingLiveIds(live, nextMessagesByConv[convId] || [], prev, nextConv);
         return {
           members: nextMembers,
           messagesByConv: nextMessagesByConv,
-          conversations: { ...s.conversations, [convId]: nextConv },
-          conversationOrder: exists
-            ? s.conversationOrder
-            : [...s.conversationOrder, convId],
+          liveIncomingIdsByConv: remaining === live ? s.liveIncomingIdsByConv
+            : { ...s.liveIncomingIdsByConv, [convId]: remaining },
+          conversations: { ...s.conversations, [convId]: protectSummary(
+            summaryFromLatestEdit(nextConv, nextMessagesByConv[convId] || []), prev,
+            nextMessagesByConv[convId] || [], s.recalledMessageIds,
+          ) },
+          conversationOrder: exists ? s.conversationOrder : [convId, ...s.conversationOrder],
         };
       });
       return;
@@ -1831,35 +2178,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       evType === "message.recalled" ||
       evType === "message.edited"
     ) {
-      const rawMsg = (payload.message || {}) as Record<string, unknown>;
-      const convId = String(
-        rawMsg.conversationId || payload.conversationId || eventObj.conversationId || ""
-      );
-      if (!convId || !rawMsg.id || rawMsg.topicId ||
+      const rawMsg = message ?? {};
+      const convId = changedId;
+      if (rawMsg.topicId || (convId && revokedConversations.has(convId))) return;
+      if (evType === "message.recalled" || rawMsg.recalledAt) {
+        const id = String(payload.messageId || eventObj.targetId || rawMsg.id || "");
+        if (id) applyMessageRecall(id, convId, String(rawMsg.recalledAt || eventObj.createdAt || new Date().toISOString()),
+          rawMsg, (payload.conversation || {}) as Record<string, unknown>);
+        return;
+      }
+      if (!convId || !rawMsg.id || get().recalledMessageIds.has(String(rawMsg.id)) ||
         (rawMsg.threadRootId && rawMsg.alsoSendToChannel === false)) return;
       const stateSnap = get();
       const snapConv = stateSnap.conversations[convId];
+      const nextMembers = { ...stateSnap.members };
+      const metadata = !projected && snapConv ? snapConv
+        : conversationMetadata(projected ?? {}, nextMembers, stateSnap.currentUser?.id, snapConv, notificationWrites.has(convId));
       const messageData = evType === "message.created" && rawMsg.creationSeq == null
         ? { ...rawMsg, creationSeq: eventObj.seq } : rawMsg;
-      const mapped = mapRawMessage(convId, messageData, stateSnap.members, {
+      const mapped = redactRecalled(mapRawMessage(convId, messageData, nextMembers, {
         currentUserId: stateSnap.currentUser?.id,
-        convKind: snapConv?.kind,
-        peerLastReadAt: snapConv?.peerLastReadAt,
-      });
-      const convPayload =
-        payload.conversation && typeof payload.conversation === "object"
-          ? (payload.conversation as Record<string, unknown>)
-          : undefined;
-      const serverUnread =
-        typeof convPayload?.unreadCount === "number"
-          ? convPayload.unreadCount
-          : undefined;
+        convKind: metadata.kind,
+        peerLastReadAt: metadata.peerLastReadAt,
+      }), stateSnap.recalledMessageIds);
       const isSystemMessage =
         mapped.kind === "system" || String(rawMsg.kind || "") === "system";
       set((s) => {
         const prevConv = s.conversations[convId];
         const isOwn = Boolean(s.currentUser?.id && mapped.senderId === s.currentUser.id);
-        let nextPeerLastReadAt = prevConv?.peerLastReadAt;
+        let nextPeerLastReadAt = metadata.peerLastReadAt;
         if (evType === "message.created" && !isOwn && !isSystemMessage) {
           const msgMs = Date.parse(mapped.createdAt);
           const prevMs = nextPeerLastReadAt ? Date.parse(nextPeerLastReadAt) : 0;
@@ -1869,69 +2216,66 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
 
         const resolvedMappedStatus: V1Message["status"] = isOwn
-          ? computeOwnMessageStatus(prevConv?.kind, nextPeerLastReadAt, mapped.createdAt)
+          ? computeOwnMessageStatus(metadata.kind, nextPeerLastReadAt, mapped.createdAt)
           : "read";
 
         const existing = s.messagesByConv[convId] || [];
         const matchIndex = existing.findIndex(
           (item) =>
             item.id === mapped.id ||
-            (mapped.clientMessageId && item.clientMessageId === mapped.clientMessageId)
+            (mapped.clientMessageId && item.senderId === mapped.senderId &&
+              item.clientMessageId === mapped.clientMessageId)
         );
         const alreadyExisted = matchIndex >= 0;
-        const recalledTimestamp =
-          evType === "message.recalled"
-            ? mapped.recalledAt || String(eventObj.createdAt || new Date().toISOString())
-            : mapped.recalledAt;
+        if (!alreadyExisted && evType !== "message.created" && prevConv?.lastMessageId !== mapped.id) {
+          // An edit outside the loaded page can still change this viewer's badge.
+          const projection = unreadProjection(projected, prevConv);
+          if (!prevConv || !projection) return s;
+          const unread = readConversationUnread(projection, prevConv);
+          const live = s.liveIncomingIdsByConv[convId] || [];
+          const remaining = remainingLiveIds(live, existing, prevConv, unread);
+          return {
+            members: nextMembers,
+            conversations: { ...s.conversations, [convId]: { ...prevConv, ...metadata, ...unread } },
+            liveIncomingIdsByConv: remaining === live ? s.liveIncomingIdsByConv
+              : { ...s.liveIncomingIdsByConv, [convId]: remaining },
+          };
+        }
+        const prior = existing[matchIndex];
+        if (prior && (prior.hiddenByCurrentUser || prior.recalledAt ||
+          (evType === "message.created" && (prior.editedAt || prior.editedLocally)) ||
+          compareEditRevision(mapped.editedAt, prior.editedAt) < 0)) return s;
 
         let nextList = alreadyExisted
           ? existing.map((item, idx) =>
               idx === matchIndex
-                ? evType === "message.recalled"
-                  ? {
-                      ...item,
-                      ...mapped,
-                      recalledAt: recalledTimestamp,
-                      creationSeq: mapped.creationSeq ?? item.creationSeq,
-                      blocks: [],
-                      reactions: {},
-                      attachments: undefined,
-                      card: undefined,
-                      cardReferences: undefined,
-                      replyToId: undefined,
-                      status: item.status === "read" ? "read" : resolvedMappedStatus,
-                    }
-                  : {
-                      ...item,
-                      ...mapped,
-                      blocks:
-                        mapped.blocks && mapped.blocks.length > 0
-                          ? mapped.blocks
-                          : [{ type: "text" as const, text: mapped.plainText }],
-                      reactions:
-                        rawMsg.reactions !== undefined ? mapped.reactions : item.reactions,
-                      hiddenByCurrentUser: rawMsg.hiddenByCurrentUser !== undefined
-                        ? mapped.hiddenByCurrentUser : item.hiddenByCurrentUser,
-                      creationSeq: mapped.creationSeq ?? item.creationSeq,
-                      attachments: mapped.attachments || item.attachments,
-                      threadReplyCount:
-                        rawMsg.threadReplyCount !== undefined || rawMsg.replyCount !== undefined
-                          ? mapped.threadReplyCount
-                          : item.threadReplyCount,
-                      replyToId: mapped.replyToId || item.replyToId,
-                      senderAvatarUrl: mapped.senderAvatarUrl || item.senderAvatarUrl,
-                      status: item.status === "read" ? "read" : resolvedMappedStatus,
-                    }
+                ? {
+                    ...item,
+                    ...mapped,
+                    editedLocally: false,
+                    // A matching sparse edit carries a preview only. Never
+                    // promote its summary to the source for the next edit.
+                    blocks: mapped.blocks ?? (mapped.editedAt && !compareEditRevision(mapped.editedAt, item.editedAt)
+                      ? item.blocks : undefined),
+                    reactions:
+                      rawMsg.reactions !== undefined ? mapped.reactions : item.reactions,
+                    hiddenByCurrentUser: rawMsg.hiddenByCurrentUser !== undefined
+                      ? mapped.hiddenByCurrentUser : item.hiddenByCurrentUser,
+                    creationSeq: mapped.creationSeq ?? item.creationSeq,
+                    attachments: mapped.attachments || item.attachments,
+                    threadReplyCount:
+                      rawMsg.threadReplyCount !== undefined || rawMsg.replyCount !== undefined
+                        ? mapped.threadReplyCount
+                        : item.threadReplyCount,
+                    replyToId: mapped.replyToId || item.replyToId,
+                    senderAvatarUrl: mapped.senderAvatarUrl || item.senderAvatarUrl,
+                    status: item.status === "read" ? "read" : resolvedMappedStatus,
+                  }
                 : item
             )
-          : [
-              ...existing,
-              {
-                ...mapped,
-                recalledAt: recalledTimestamp,
-                status: resolvedMappedStatus,
-              },
-            ];
+          : evType === "message.created" ? insertReceivedMessage(existing, {
+              ...mapped, status: resolvedMappedStatus,
+            }) : existing;
 
         if (evType === "message.created" && !isOwn && !isSystemMessage && nextPeerLastReadAt) {
           const peerMs = Date.parse(nextPeerLastReadAt);
@@ -1951,101 +2295,62 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
 
         const previousLive = s.liveIncomingIdsByConv[convId] || [];
-        const serverProjection = readConversationUnread(convPayload, prevConv);
+        const projection = unreadProjection(projected, prevConv);
+        const serverProjection = readConversationUnread(projection, prevConv);
         const readSequence = serverProjection.lastReadSeq ?? -1;
-        // Event payloads can carry a more recent read marker than our local copy.
-        const consumed = readSequence > (prevConv?.lastReadSeq ?? -1)
-          ? new Set(nextList.filter((message) => (message.creationSeq ?? Infinity) <= readSequence).map((message) => message.id))
-          : undefined;
-        const live = consumed ? previousLive.filter((id) => !consumed.has(id)) : previousLive;
-        const arrived = evType === "message.created" && !alreadyExisted &&
+        const live = remainingLiveIds(previousLive, nextList, prevConv, serverProjection);
+        // A group notice can carry a viewer count and first-unread ID before
+        // that row itself arrives. Its later sparse event must not add it again.
+        const arrived = evType === "message.created" && !alreadyExisted && prevConv?.firstUnreadMessageId !== mapped.id &&
+          prevConv?.lastMessageId !== mapped.id && prevConv?.lastReadMessageId !== mapped.id &&
           unreadMessage(mapped, s.currentUser?.id) && !live.includes(mapped.id) &&
-          serverUnread !== 0 && (mapped.creationSeq ?? Infinity) > readSequence;
-        const wasUnreadBeforeRecall =
-          (evType === "message.recalled" || Boolean(mapped.recalledAt) || Boolean(mapped.hiddenByCurrentUser)) &&
-          (live.includes(mapped.id) ||
-            (serverUnread === undefined &&
-              (prevConv?.unreadCount ?? 0) > 0 &&
-              mapped.senderId !== s.currentUser?.id &&
-              mapped.kind !== "system" &&
-              (mapped.creationSeq !== undefined && readSequence >= 0
-                ? mapped.creationSeq > readSequence
-                : true)));
-        const removed = wasUnreadBeforeRecall;
-        const nextLive = serverUnread !== undefined && serverProjection.unreadCount === 0 ? []
-          : arrived ? [...live, mapped.id]
+          projection?.unreadCount !== 0 && (mapped.creationSeq ?? Infinity) > readSequence;
+        const wasUnread = prior && prevConv?.unreadCount > 0 && unreadMessage(prior, s.currentUser?.id) &&
+          (prior.creationSeq !== undefined && readSequence >= 0 ? prior.creationSeq > readSequence
+            : live.includes(mapped.id) || prevConv.firstUnreadMessageId === mapped.id);
+        const removed = wasUnread && mapped.hiddenByCurrentUser;
+        const nextLive = arrived ? [...live, mapped.id]
           : removed ? live.filter((id) => id !== mapped.id) : live;
-        const serverMention =
-          typeof convPayload?.mentionCount === "number" && Number.isSafeInteger(convPayload.mentionCount)
-            ? convPayload.mentionCount
-            : undefined;
-        const mentionedMe = arrived && messageMentionsCurrentUser(mapped, s.currentUser?.id);
-        const recalledMention =
-          removed && messageMentionsCurrentUser(mapped, s.currentUser?.id);
-        const computedUnreadCount = Math.max(
-          0,
-          serverProjection.unreadCount + Number(arrived) - Number(removed)
-        );
-        const computedMentionCount =
-          serverMention !== undefined
-            ? serverMention
-            : computedUnreadCount === 0
-              ? 0
-              : Math.min(
-                  computedUnreadCount,
-                  Math.max(
-                    0,
-                    (prevConv?.mentionCount ?? 0) + Number(mentionedMe) - Number(recalledMention)
-                  )
-                );
-        const nextUnread = serverUnread !== undefined
-          ? {
-              ...serverProjection,
-              mentionCount:
-                serverMention !== undefined
-                  ? serverMention
-                  : serverProjection.unreadCount === 0
-                    ? 0
-                    : Math.min(
-                        serverProjection.unreadCount,
-                        Math.max(
-                          0,
-                          (prevConv?.mentionCount ?? 0) + Number(mentionedMe) - Number(recalledMention)
-                        )
-                      ),
-            }
-          : readConversationUnread({
-              unreadCount: computedUnreadCount,
-              mentionCount: computedMentionCount,
-              firstUnreadMessageId: removed && serverProjection.firstUnreadMessageId === mapped.id ? nextLive[0] ?? null
-                : arrived && serverProjection.unreadCount === 0 ? mapped.id : serverProjection.firstUnreadMessageId,
-            }, serverProjection);
+        const group = metadata.kind === "group";
+        let mentionDelta = 0;
+        if (projection?.mentionCount === undefined && (arrived || wasUnread)) {
+          const updated = prior ? nextList[matchIndex] : mapped;
+          if (!updated.hiddenByCurrentUser && messageMentionsCurrentUser(updated, s.currentUser?.id, group)) mentionDelta++;
+          if (wasUnread && messageMentionsCurrentUser(prior, s.currentUser?.id, group)) mentionDelta--;
+        }
+        const nextUnread = readConversationUnread(projection, prevConv, {
+          unreadDelta: Number(arrived) - (removed ? 1 : 0), mentionDelta,
+        });
+        if (removed && nextUnread.firstUnreadMessageId === mapped.id) nextUnread.firstUnreadMessageId = nextLive[0] ?? null;
+        if (arrived && !prevConv?.unreadCount && !nextUnread.firstUnreadMessageId) nextUnread.firstUnreadMessageId = mapped.id;
 
-        const isLatestInConv =
-          evType === "message.created" ||
-          nextList[nextList.length - 1]?.id === mapped.id;
+        const matchedId = existing[matchIndex]?.id || mapped.id;
+        const previousTail = existing.at(-1);
+        const older = previousTail?.creationSeq !== undefined && mapped.creationSeq !== undefined
+          ? mapped.creationSeq < previousTail.creationSeq
+          : Boolean(prevConv?.lastMessageAt && !prevConv.lastMessageId?.startsWith("opt_") &&
+            Date.parse(mapped.createdAt) < Date.parse(prevConv.lastMessageAt));
+        const promote = evType === "message.created" && !alreadyExisted && !older &&
+          prevConv?.lastMessageId !== mapped.id && prevConv?.lastReadMessageId !== mapped.id &&
+          !mapped.hiddenByCurrentUser;
+        const isLatestInConv = !mapped.hiddenByCurrentUser && (promote ||
+          (prevConv && isSummaryMessage(prevConv, existing, matchedId)));
 
-        const summaryText =
-          evType === "message.recalled"
-            ? isOwn
-              ? "你撤回了一条消息"
-              : `${mapped.senderName} 撤回了一条消息`
-            : formatConversationPreviewText(mapped.plainText);
-        const nextSenderId =
-          evType === "message.recalled" ? undefined : mapped.senderId;
-        const nextSenderName =
-          evType === "message.recalled" ? undefined : mapped.senderName;
+        const summaryText = formatConversationPreviewText(mapped.plainText);
+        const nextSenderId = mapped.senderId;
+        const nextSenderName = mapped.senderName;
 
         const nextConv: V1Conversation = prevConv
           ? {
               ...prevConv,
+              ...metadata,
+              lastMessageId: isLatestInConv ? mapped.id : prevConv.lastMessageId,
               lastMessageText: isLatestInConv
                 ? summaryText
                 : prevConv.lastMessageText,
-              lastMessageAt:
-                evType === "message.edited" || evType === "message.recalled"
-                  ? prevConv.lastMessageAt || mapped.createdAt
-                  : mapped.createdAt,
+              lastMessageAt: isLatestInConv && evType === "message.created"
+                ? mapped.createdAt
+                : prevConv.lastMessageAt,
               lastMessageSenderId: isLatestInConv
                 ? nextSenderId
                 : prevConv.lastMessageSenderId,
@@ -2057,13 +2362,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             }
           : {
               id: convId,
-              kind: "group",
-              title: String(
-                convPayload?.displayTitle || convPayload?.title || "新对话"
-              ),
+              ...metadata,
               ...nextUnread,
               pinnedMessageIds: [],
-              memberIds: [],
+              lastMessageId: mapped.id,
               lastMessageText: summaryText,
               lastMessageAt: mapped.createdAt,
               lastMessageSenderId: nextSenderId,
@@ -2071,12 +2373,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               peerLastReadAt: nextPeerLastReadAt,
             };
 
-        const nextMembers = { ...s.members };
-        if (Array.isArray(convPayload?.members)) {
-          for (const m of convPayload.members as Array<Record<string, unknown>>) {
-            upsertRawMemberRecord(nextMembers, m);
-          }
-        }
         backfillMemberFromMessage(nextMembers, mapped);
 
         let nextTypingByConv = s.typingByConv;
@@ -2108,7 +2404,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             [convId]: nextConv,
           },
           conversationOrder:
-            evType === "message.created"
+            promote
               ? [convId, ...s.conversationOrder.filter((id) => id !== convId)]
               : prevConv
                 ? s.conversationOrder
@@ -2135,7 +2431,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     }
 
     if (evType === "conversation.member_added") {
-      const convId = String(payload.conversationId || eventObj.conversationId || "");
+      const convId = changedId;
       const userId = String(payload.userId || eventObj.targetId || "");
       if (!convId || !userId) return;
       set((s) => {
@@ -2162,25 +2458,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     }
 
     if (evType === "conversation.member_removed") {
-      const convId = String(payload.conversationId || eventObj.conversationId || "");
+      const convId = changedId;
       const userId = String(payload.userId || eventObj.targetId || "");
       if (!convId || !userId) return;
       set((s) => {
         const prevConv = s.conversations[convId];
         if (!prevConv) return s;
-        if (s.currentUser?.id && userId === s.currentUser.id) {
-          const nextConversations = { ...s.conversations };
-          delete nextConversations[convId];
-          const nextOrder = s.conversationOrder.filter((id) => id !== convId);
-          return {
-            conversations: nextConversations,
-            conversationOrder: nextOrder,
-            pinnedConversationIds: s.pinnedConversationIds.filter((id) => id !== convId),
-            liveIncomingIdsByConv: { ...s.liveIncomingIdsByConv, [convId]: [] },
-            activeConversationId:
-              s.activeConversationId === convId ? nextOrder[0] || null : s.activeConversationId,
-          };
-        }
         return {
           conversations: {
             ...s.conversations,
@@ -2197,66 +2480,159 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     if (evType === "message.pinned" || evType === "message.unpinned") {
       const convId = String(payload.conversationId || eventObj.conversationId || "");
       const msgId = String(payload.messageId || eventObj.targetId || "");
-      if (!convId || !msgId) return;
-      set((s) => {
-        const prevConv = s.conversations[convId];
-        if (!prevConv) return s;
-        const nextPins =
-          evType === "message.pinned"
-            ? prevConv.pinnedMessageIds.includes(msgId)
-              ? prevConv.pinnedMessageIds
-              : [msgId, ...prevConv.pinnedMessageIds]
-            : prevConv.pinnedMessageIds.filter((id) => id !== msgId);
-        return {
-          conversations: {
-            ...s.conversations,
-            [convId]: { ...prevConv, pinnedMessageIds: nextPins },
-          },
-        };
-      });
+      pinWrites.receive(convId, msgId, evType === "message.pinned", Number(eventObj.seq));
     }
   };
 
-  return {
-    isPreviewMode: false,
-    hasMoreBeforeByConv: {},
-    loadingOlderByConv: {},
-    authStatus: "checking",
-    workspaceAvailability: "checking",
-    workspaceStatusMessage: null,
-    connectionStatus: "connected",
-    currentUser: null,
-    boundEmail: "",
-    systemAnnouncement: null,
-    dismissedAnnouncementKey: null,
-    quotaUsedBytes: 0,
-    quotaLimitBytes: 512 * 1024 * 1024,
-    conversations: {},
-    conversationOrder: [],
-    pinnedConversationIds: [],
-    userPreferences: {},
-    messagesByConv: {},
-    cardRevisions: {},
-    members: {},
-    activeConversationId: null,
-    conversationEntry: null,
-    liveIncomingIdsByConv: {},
-    highlightedMessageId: null,
-    threadsByRootId: {},
-    drafts: {},
-    scrollTops: {},
-    editingMessageId: null,
-    typingByConv: {},
-    recalledDrafts: {},
+  // The optimistic row owns the retry payload. Reusing it also preserves the
+  // original mention targets when a participant changes their name mid-send.
+  async function deliverWorkspaceMessage(message: V1Message) {
+    const { sessionEpoch } = get();
+    const { conversationId, clientMessageId, attachments, replyToId, plainText, senderId } = message;
+    const blocks: Array<Record<string, unknown>> = (message.blocks || []).map((block) =>
+      block.type === "emote_collection" ? { type: block.type, shareId: block.shareId } : block
+    );
+    for (const file of attachments || []) {
+      if (file.id) blocks.push({ type: "attachment", attachmentId: file.id });
+    }
+    try {
+      const res = await apiV1.sendMessage(conversationId, plainText, {
+        replyToMessageId: replyToId,
+        clientMessageId,
+        attachmentIds: attachments?.map((a) => a.id),
+        blocks,
+      });
+      const state = get();
+      const conv = state.conversations[conversationId];
+      if (state.sessionEpoch !== sessionEpoch || !conv) return false;
+      const list = state.messagesByConv[conversationId] || [];
+      const index = list.findIndex((m) => m.id === message.id);
+      // Realtime may have replaced this row with the canonical message already.
+      if (index === -1) {
+        return list.some((row) => row.senderId === senderId && row.clientMessageId === clientMessageId);
+      }
+      const raw = res.message as Record<string, unknown> | undefined;
+      if (!raw?.id) throw new Error("未收到消息确认，请重试");
+      const mapped = mapRawMessage(conversationId, raw, state.members, {
+        currentUserId: senderId,
+        convKind: conv.kind,
+        peerLastReadAt: conv.peerLastReadAt,
+      });
+      const confirmed = redactRecalled({
+        ...mapped,
+        clientMessageId,
+        senderId,
+        senderName: state.currentUser?.displayName || message.senderName,
+        plainText: mapped.plainText || plainText,
+        blocks: mapped.blocks || message.blocks,
+        replyToId: mapped.replyToId || replyToId,
+        attachments: mapped.attachments || attachments,
+        status: computeOwnMessageStatus(conv.kind, conv.peerLastReadAt, mapped.createdAt),
+      }, state.recalledMessageIds);
+      const duplicate = list.some((m) => m.id === confirmed.id);
+      set({
+        messagesByConv: {
+          ...state.messagesByConv,
+          [conversationId]: duplicate
+            ? list.filter((m) => m.id !== message.id)
+            : list.map((m) => m.id === message.id ? confirmed : m),
+        },
+        ...(!duplicate && index === list.length - 1 ? {
+          conversations: {
+            ...state.conversations,
+            [conversationId]: {
+              ...conv,
+              lastMessageId: confirmed.id,
+              lastMessageText: formatConversationPreviewText(confirmed.plainText),
+              lastMessageAt: confirmed.createdAt,
+            },
+          },
+        } : {}),
+      });
+      return true;
+    } catch (err) {
+      const state = get();
+      const list = state.messagesByConv[conversationId] || [];
+      if (state.sessionEpoch !== sessionEpoch || !state.conversations[conversationId] ||
+          !list.some((m) => m.id === message.id)) return false;
+      set({
+        messagesByConv: {
+          ...state.messagesByConv,
+          [conversationId]: list.map((m) => m.id === message.id ? { ...m, status: "failed" } : m),
+        },
+      });
+      useEmoteStore.getState().showToast(err instanceof Error ? err.message : "发送消息失败，请稍后重试");
+      return false;
+    }
+  }
 
+  async function queueWorkspaceMessage(
+    conversationId: string,
+    plainText: string,
+    blocks: V1MessageBlock[],
+    replyToId?: string,
+    attachments?: V1MessageAttachment[]
+  ) {
+    const state = get();
+    const user = state.currentUser;
+    const conv = state.conversations[conversationId];
+    if (!user || !conv) return false;
+    const clientMessageId = `cli_${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    const message: V1Message = {
+      id: `opt_${clientMessageId}`,
+      clientMessageId,
+      conversationId,
+      senderId: user.id,
+      senderName: user.displayName,
+      plainText,
+      blocks: blocks.length ? blocks : undefined,
+      attachments,
+      replyToId,
+      createdAt,
+      status: state.isPreviewMode
+        ? computeOwnMessageStatus(conv.kind, conv.peerLastReadAt, createdAt)
+        : "sending",
+      reactions: {},
+    };
+    set({
+      messagesByConv: {
+        ...state.messagesByConv,
+        [conversationId]: [...(state.messagesByConv[conversationId] || []), message],
+      },
+      conversationOrder: [conversationId, ...state.conversationOrder.filter((id) => id !== conversationId)],
+      conversations: {
+        ...state.conversations,
+        [conversationId]: {
+          ...conv,
+          lastMessageId: message.id,
+          lastMessageText: formatConversationPreviewText(plainText),
+          lastMessageAt: createdAt,
+          lastMessageSenderId: user.id,
+          lastMessageSenderName: user.displayName,
+        },
+      },
+    });
+    return state.isPreviewMode || deliverWorkspaceMessage(message);
+  }
+
+  return {
+    ...newWorkspaceSession(0),
     applyRealtimeEvent,
 
+    p2pSessionEpoch: 0,
     p2pRoom: null,
+    pendingP2PInvite: null,
+    cancelP2PInvite,
     p2pAesKey: null,
     p2pMessages: [],
     p2pDraft: "",
 
     bootstrapWorkspace: async () => {
+      const revision = ++bootstrapRevision;
+      const pinBaseline = pinWrites.capture();
+      const baseline = get().messagesByConv;
+      const initialConversations = get().conversations;
       if (
         import.meta.env.DEV &&
         typeof window !== "undefined" &&
@@ -2264,6 +2640,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ) {
         const fixture = buildDevPreviewFixture();
         set({
+          ...resetWorkspaceSession(),
           isPreviewMode: true,
           authStatus: "authenticated",
           workspaceAvailability: "ready",
@@ -2285,82 +2662,37 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         return;
       }
 
-      if (
-        get().authStatus !== "authenticated" &&
-        typeof window !== "undefined" &&
-        !window.location?.pathname?.startsWith("/direct") &&
-        !(window.location?.hash || "").includes("#k=")
-      ) {
-        const cached = loadBootstrapShellCache();
-        if (cached) {
-          useEmoteStore
-            .getState()
-            .hydrateTabOrderFromPreferences(cached.userPreferences?.emoteTabOrder);
-          useDisplayPrefsStore
-            .getState()
-            .hydrateFromAccountPreferences(cached.userPreferences);
-          const hydratedMessages: Record<string, V1Message[]> = {
-            ...(cached.cachedMessagesByConv || {}),
-          };
-          if (
-            cached.activeConversationId &&
-            cached.activeMessages.length > 0 &&
-            !hydratedMessages[cached.activeConversationId]
-          ) {
-            hydratedMessages[cached.activeConversationId] = cached.activeMessages;
-          }
-          set({
-            authStatus: "authenticated",
-            workspaceAvailability: "ready",
-            workspaceStatusMessage: null,
-            connectionStatus: "reconnecting",
-            currentUser: cached.currentUser,
-            quotaUsedBytes: cached.quotaUsedBytes,
-            quotaLimitBytes: cached.quotaLimitBytes,
-            members: cached.members,
-            conversations: cached.conversations,
-            conversationOrder: cached.conversationOrder,
-            pinnedConversationIds: cached.pinnedConversationIds,
-            userPreferences: cached.userPreferences,
-            activeConversationId: cached.activeConversationId,
-            messagesByConv: hydratedMessages,
-          });
-        }
-      }
-
+      const finishSnapshot = workspaceReconnect?.trackSnapshot();
       try {
-        const [raw, drafts, scrollTops] = await Promise.all([
-          apiV1.getBootstrap(),
-          loadWorkspaceDrafts(),
-          loadWorkspaceScrolls(),
-        ]);
+        const raw = await apiV1.getBootstrap();
+        if (revision !== bootstrapRevision) return;
         const parsed = parseBootstrapPayload(raw);
         if (!parsed.workspaceEnabled) {
-          clearBootstrapShellCache();
-          teardownWorkspaceSocket();
-          set({
-            authStatus: "unauthenticated",
-            workspaceAvailability: "disabled",
-            workspaceStatusMessage:
-              "当前环境未开启共享空间（WORKSPACE_ENABLED=false）。如需测试共享空间，请配置开发数据库并启用 WORKSPACE_ENABLED=true；你也可以直接免登录使用私密直连通道。",
-          });
+          endWorkspaceSession("disabled", "共享空间暂未开启，仍可使用私密直连。");
           return;
         }
         if (!parsed.currentUser) {
-          clearBootstrapShellCache();
-          teardownWorkspaceSocket();
-          set({
-            authStatus: "unauthenticated",
-            workspaceAvailability: "ready",
-            workspaceStatusMessage: null,
-          });
+          endWorkspaceSession("ready");
           return;
         }
+
+        const userId = parsed.currentUser.id;
+        const sameActor = !get().isPreviewMode && get().currentUser?.id === userId;
+        // A temporary credential failure can leave a guest in the same private
+        // room. Never carry that room across a verified change of account.
+        const previousActor = get().currentUser?.id ?? privateRoomAccount;
+        if (previousActor && previousActor !== userId) get().leaveP2PRoom();
+        if (!sameActor && get().currentUser) set(resetWorkspaceSession());
+        // In-memory drafts may have changed since the refresh started.
+        const restore = sameActor ? null : Promise.all([
+          loadWorkspaceDrafts(userId),
+          loadWorkspaceScrolls(userId),
+        ]);
 
         const hasSavedConv = Object.values(parsed.conversations).some((c) => c.kind === "saved");
         if (!hasSavedConv) {
           try {
-            const savedRes = await apiV1.ensureSavedConversation();
+            const savedRes = await apiV1.ensureSavedConversation(userId);
             if (savedRes.conversationId && !parsed.conversations[savedRes.conversationId]) {
               parsed.conversations[savedRes.conversationId] = {
                 id: savedRes.conversationId,
@@ -2374,16 +2706,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               parsed.conversationOrder.unshift(savedRes.conversationId);
               parsed.messagesByConv[savedRes.conversationId] = [];
             }
-          } catch {
-            // Non-fatal if migration pending
+          } catch (error) {
+            if (error instanceof ApiClientError && error.status === 401) throw error;
           }
+          if (revision !== bootstrapRevision) return;
         }
 
         let userPreferences = parsed.userPreferences;
         let pinnedConversationIds = parsed.pinnedConversationIds;
         if (!parsed.hasEmbeddedPreferences) {
           try {
-            const prefRes = await apiV1.getPreferences();
+            const prefRes = await apiV1.getPreferences(userId);
             if (prefRes.preferences && typeof prefRes.preferences === "object") {
               userPreferences = prefRes.preferences;
               if (Array.isArray(prefRes.preferences.pinnedConversationIds)) {
@@ -2392,28 +2725,48 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                   .filter(Boolean);
               }
             }
-          } catch {
-            // Non-fatal
+          } catch (error) {
+            if (error instanceof ApiClientError && error.status === 401) throw error;
           }
         }
 
+        const restored = await restore;
+        if (revision !== bootstrapRevision) return;
         const prevState = get();
-        const sameActor = prevState.currentUser?.id === parsed.currentUser.id;
-        const currentActive = prevState.activeConversationId;
+        if (sameActor && workspaceReconnect) {
+          // Never interpret a conversation created during this request as revoked.
+          const missedConversation = initialConversations !== prevState.conversations &&
+            Object.keys(prevState.conversations).some((id) =>
+              !Object.hasOwn(initialConversations, id) && !Object.hasOwn(parsed.conversations, id));
+          if (missedConversation && finishSnapshot) return;
+          const recovery = workspaceReconnect.refreshIfBehind(parsed.eventCursor, missedConversation);
+          if (recovery) return recovery;
+        }
+        const [drafts, scrollTops] = restored ?? [prevState.drafts, prevState.scrollTops];
+        const currentActive = sameActor ? prevState.activeConversationId : lastConversationFor(userId);
         const firstConvId =
           currentActive && parsed.conversations[currentActive]
             ? currentActive
             : parsed.conversationOrder[0] || null;
 
         const mergedMessagesByConv: Record<string, V1Message[]> = {};
+        const historyGapsByConv: WorkspaceState["historyGapsByConv"] = {};
         const liveIncomingIdsByConv: WorkspaceState["liveIncomingIdsByConv"] = {};
         for (const convId of Object.keys(parsed.conversations)) {
-          const incoming = parsed.messagesByConv[convId] || [];
+          const incoming = (parsed.messagesByConv[convId] || []).map((row) => redactRecalled(row, prevState.recalledMessageIds));
+          parsed.conversations[convId] = protectSummary(
+            parsed.conversations[convId], sameActor ? prevState.conversations[convId] : undefined, incoming, prevState.recalledMessageIds,
+          );
           const existing =
             sameActor
               ? prevState.messagesByConv[convId] || []
               : [];
-          mergedMessagesByConv[convId] = incoming.length > 0 ? incoming : existing;
+          const history = reconcileSnapshot(
+            existing, prevState.historyGapsByConv[convId] || [], incoming, sameActor ? baseline[convId] || [] : [],
+          );
+          mergedMessagesByConv[convId] = history.messages;
+          parsed.conversations[convId] = summaryFromLatestEdit(parsed.conversations[convId], history.messages);
+          if (history.gaps.length) historyGapsByConv[convId] = history.gaps;
           if (sameActor && parsed.conversations[convId].unreadCount > 0 && prevState.liveIncomingIdsByConv[convId]?.length) {
             liveIncomingIdsByConv[convId] = prevState.liveIncomingIdsByConv[convId];
           }
@@ -2430,7 +2783,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           lastMessageAt: parsed.conversations[firstConvId]?.lastMessageAt,
         } : null;
 
+        signOutTarget = undefined;
+        ({ userPreferences, pinnedConversationIds } = pinWrites.reconcile(
+          sameActor ? pinBaseline : undefined, parsed.conversations, { userPreferences, pinnedConversationIds },
+        ));
+        if (sameActor) pruneRemovedConversations(parsed.conversations);
+        for (const id of parsed.conversationOrder) revokedConversations.delete(id);
         set({
+          isPreviewMode: false,
+          logoutWarning: null,
           authStatus: "authenticated",
           workspaceAvailability: "ready",
           workspaceStatusMessage: null,
@@ -2451,107 +2812,98 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           pinnedConversationIds,
           userPreferences,
           messagesByConv: mergedMessagesByConv,
+          historyGapsByConv,
           activeConversationId: firstConvId,
           conversationEntry,
           liveIncomingIdsByConv,
-          drafts,
-          scrollTops,
+          drafts: visibleEntries(drafts, parsed.conversations),
+          scrollTops: visibleEntries(scrollTops, parsed.conversations),
         });
 
-        saveBootstrapShellCache(get());
+        if (get().p2pAesKey) privateRoomAccount = userId;
+        rememberConversation(get());
         useEmoteStore.getState().hydrateTabOrderFromPreferences(userPreferences.emoteTabOrder);
         useDisplayPrefsStore.getState().hydrateFromAccountPreferences(userPreferences);
-        connectWorkspaceRealtime(parsed.eventCursor);
-        void setWorkspaceSyncCursor(parsed.eventCursor);
+        connectWorkspaceRealtime(userId, parsed.eventCursor);
+        void setWorkspaceSyncCursor(userId, parsed.eventCursor);
         void useEmoteStore.getState().loadEmoteState(false);
 
         if (firstConvId) {
-          void get().loadConversationMessages(firstConvId);
+          void get().loadConversationMessages(firstConvId, Boolean(previousEntry));
         }
       } catch (err) {
-        teardownWorkspaceSocket();
+        if (revision !== bootstrapRevision) return;
         if (err instanceof ApiClientError) {
           if (err.code === "workspace.disabled") {
-            clearBootstrapShellCache();
-            set({
-              authStatus: "unauthenticated",
-              workspaceAvailability: "disabled",
-              workspaceStatusMessage:
-                "当前环境未开启共享空间（WORKSPACE_ENABLED=false）。如需验证共享空间，请配置本地开发数据库并设置 WORKSPACE_ENABLED=true，或直接进入私密直连通道。",
-            });
+            endWorkspaceSession("disabled", "共享空间暂未开启，仍可使用私密直连。");
             return;
           }
-          if (err.code === "auth.required" || err.status === 401) {
-            clearBootstrapShellCache();
-            set({
-              authStatus: "unauthenticated",
-              workspaceAvailability: "ready",
-              workspaceStatusMessage: null,
-            });
+          if (err.code === "auth.required" || err.status === 401 || err.status === 403) {
+            endWorkspaceSession("ready");
             return;
           }
         }
-        try {
-          const health = await apiV1.getHealth();
-          if (health.workspace?.enabled !== true) {
-            set({
-              authStatus: "unauthenticated",
-              workspaceAvailability: "disabled",
-              workspaceStatusMessage:
-                "当前环境未开启共享空间（仅直连信令服务在线或 WORKSPACE_ENABLED=false）。启用开发库后即可登录，或直接使用私密直连通道。",
-            });
-            return;
-          }
-          set({
-            authStatus: "unauthenticated",
-            workspaceAvailability: "unreachable",
-            workspaceStatusMessage:
-              "共享空间初始化接口返回异常，请检查 PostgreSQL 连接与 036 数据库迁移状态，或直接使用私密直连通道。",
-          });
-        } catch {
-          set({
-            authStatus: "unauthenticated",
-            workspaceAvailability: "unreachable",
-            workspaceStatusMessage:
-              "共享空间后端服务 (127.0.0.1:8898) 未连接或尚未执行 036 数据库迁移。请运行 pnpm dev 启动完整双通道后端。",
-          });
+        if (!get().isPreviewMode && get().authStatus === "authenticated") {
+          set({ connectionStatus: "offline" });
+          return;
         }
+        const health = await apiV1.getHealth().catch(() => null);
+        if (revision !== bootstrapRevision) return;
+        if (health && health.workspace?.enabled !== true) {
+          endWorkspaceSession("disabled", "共享空间暂未开启，仍可使用私密直连。");
+        } else {
+          endWorkspaceSession("unreachable", "暂时无法连接共享空间，请检查网络后重试。");
+        }
+      } finally {
+        finishSnapshot?.();
       }
     },
 
     acceptInviteAndBootstrap: async (inviteCode, profile) => {
+      const revision = ++bootstrapRevision;
       await apiV1.acceptInvite(inviteCode, profile);
-      await get().bootstrapWorkspace();
+      if (revision === bootstrapRevision) await get().bootstrapWorkspace();
     },
 
-    logout: async () => {
-      clearBootstrapShellCache();
-      teardownWorkspaceSocket();
-      historyRequests.clear();
-      readRequests.clear();
-      await apiV1.logout().catch(() => {});
-      if (typeof window !== "undefined" && window.location?.pathname?.startsWith("/workspace")) {
-        window.history?.replaceState?.(null, "", "/");
-      }
+    invalidateWorkspaceSession: (offline, accountChanged = false) => {
+      if (get().isPreviewMode || !get().currentUser) return;
+      ++bootstrapRevision;
+      if (accountChanged && !offline) get().leaveP2PRoom();
+      // Leave the new tab's remembered selection intact.
       set({
+        ...resetWorkspaceSession(),
         authStatus: "unauthenticated",
-        currentUser: null,
-        boundEmail: "",
-        systemAnnouncement: null,
-        dismissedAnnouncementKey: null,
-        conversations: {},
-        conversationOrder: [],
-        pinnedConversationIds: [],
-        userPreferences: {},
-        messagesByConv: {},
-        cardRevisions: {},
-        activeConversationId: null,
-        conversationEntry: null,
-        liveIncomingIdsByConv: {},
+        workspaceAvailability: "ready",
+        workspaceStatusMessage: offline
+          ? "浏览器登录状态已变化，暂时无法确认账号。请联网后重试。"
+          : "共享空间登录状态已变化，请重新确认账号。",
       });
     },
 
-    loadConversationMessages: async (conversationId) => {
+    logout: async () => {
+      ++bootstrapRevision;
+      const actor = get().isPreviewMode ? undefined : get().currentUser?.id;
+      get().leaveP2PRoom();
+      if (typeof window !== "undefined" && window.location?.pathname?.startsWith("/workspace")) {
+        window.history?.replaceState?.(null, "", "/");
+      }
+      endWorkspaceSession("ready");
+      if (!actor) return;
+      signOutTarget = actor;
+      await confirmLogout(actor, false);
+    },
+
+    retryLogout: async () => {
+      if (get().logoutWarning !== "unconfirmed" || !signOutTarget || get().currentUser) return;
+      await confirmLogout(signOutTarget, true);
+    },
+
+    dismissLogoutWarning: () => {
+      signOutTarget = undefined;
+      set({ logoutWarning: null });
+    },
+
+    loadConversationMessages: async (conversationId, keepPosition = false) => {
       const initial = get();
       if (initial.isPreviewMode) return;
       const revision = initial.conversationEntry?.revision;
@@ -2564,28 +2916,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         const snap = get();
         if (historyRequests.get(conversationId) !== request || snap.currentUser?.id !== initial.currentUser?.id ||
           !snap.conversations[conversationId] || !Array.isArray(res.messages)) return;
-        const conv = snap.conversations[conversationId];
-        const nextMembers = { ...snap.members };
-        const mapped = res.messages.map((m) => {
-          const msg = mapRawMessage(conversationId, m, nextMembers, {
-            currentUserId: snap.currentUser?.id,
-            convKind: conv?.kind,
-            peerLastReadAt: conv?.peerLastReadAt,
-          });
-          backfillMemberFromMessage(nextMembers, msg);
-          return msg;
-        });
+        const { messages: mapped, members: nextMembers } = mapHistory(snap, conversationId, res.messages);
         const local = snap.messagesByConv[conversationId] || [];
-        const window = mergeWorkspaceMessageWindow(local, mapped, {
+        const reconciled = mergeWorkspaceMessageWindow(local, mapped, {
           baselineMessages: baseline,
           requestRevision: 0,
           currentRevision: local === baseline ? 0 : 1,
           authoritativeWindow: true,
           preservePostRequestMessages: true,
         });
+        const newestEdits = new Map<string, V1Message>();
+        for (const rows of [local, mapped]) {
+          for (const row of rows) {
+            if (row.editedAt || row.editedLocally) newestEdits.set(row.id, withNewerEdit(row, newestEdits.get(row.id)));
+          }
+        }
+        const latest = newestEdits.size ? reconciled.map((row) => withNewerEdit(row, newestEdits.get(row.id))) : reconciled;
+        const keep = (keepPosition && snap.activeConversationId === conversationId) ||
+          (snap.historyTarget?.conversationId === conversationId && snap.historyTarget.state !== "failed");
+        const { messages: window, gaps } = reconcileLatest(
+          local, snap.historyGapsByConv[conversationId] || [], withPendingRows(local, latest), keep,
+        );
+        const unreadIds = new Set(window.filter((message) => unreadMessage(message, snap.currentUser?.id)).map((m) => m.id));
         history = "ready";
         set((s) => ({
-          members: { ...s.members, ...nextMembers },
+          members: nextMembers,
+          conversations: {
+            ...s.conversations, [conversationId]: summaryFromLatestEdit(s.conversations[conversationId], window),
+          },
+          historyGapsByConv: { ...s.historyGapsByConv, [conversationId]: gaps },
           messagesByConv: {
             ...s.messagesByConv,
             [conversationId]: window,
@@ -2596,13 +2955,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           },
           liveIncomingIdsByConv: {
             ...s.liveIncomingIdsByConv,
-            [conversationId]: (s.liveIncomingIdsByConv[conversationId] || []).filter((id) =>
-              window.some((message) => message.id === id && unreadMessage(message, s.currentUser?.id))),
+            [conversationId]: (s.liveIncomingIdsByConv[conversationId] || []).filter((id) => unreadIds.has(id)),
           },
         }));
-        if (get().activeConversationId === conversationId) {
-          saveBootstrapShellCache(get());
-        }
       } catch {
         // Keep existing cached messages
       } finally {
@@ -2616,110 +2971,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     loadOlderMessages: async (conversationId) => {
       const initial = get();
-      if (initial.isPreviewMode || initial.loadingOlderByConv[conversationId]) return 0;
       const existing = initial.messagesByConv[conversationId] || [];
-      const oldestAnchor = existing.find((m) => !m.id.startsWith("opt_"));
-      if (!oldestAnchor || initial.hasMoreBeforeByConv[conversationId] === false) return 0;
-
-      set((s) => ({
-        loadingOlderByConv: { ...s.loadingOlderByConv, [conversationId]: true },
-      }));
+      const oldest = existing.find((m) => m.status !== "sending" && m.status !== "failed");
+      if (!oldest || initial.isPreviewMode || initial.loadingOlderByConv[conversationId] ||
+        initial.hasMoreBeforeByConv[conversationId] === false) return 0;
+      set({ loadingOlderByConv: { ...initial.loadingOlderByConv, [conversationId]: true } });
       try {
-        const res = await apiV1.listMessages(conversationId, {
-          before: oldestAnchor.id,
-          limit: 60,
-        });
+        const res = await apiV1.listMessages(conversationId, { before: oldest.id, limit: 60 });
         const snap = get();
-        if (snap.currentUser?.id !== initial.currentUser?.id || !Array.isArray(res.messages)) {
-          return 0;
-        }
-        const conv = snap.conversations[conversationId];
-        const nextMembers = { ...snap.members };
-        const mapped = res.messages.map((m) => {
-          const msg = mapRawMessage(conversationId, m, nextMembers, {
-            currentUserId: snap.currentUser?.id,
-            convKind: conv?.kind,
-            peerLastReadAt: conv?.peerLastReadAt,
-          });
-          backfillMemberFromMessage(nextMembers, msg);
-          return msg;
+        const current = snap.messagesByConv[conversationId] || [];
+        if (snap.sessionEpoch !== initial.sessionEpoch || !snap.conversations[conversationId] ||
+          !Array.isArray(res.messages) || current.find((m) => m.status !== "sending" && m.status !== "failed")?.id !== oldest.id) return 0;
+        const page = mapHistory(snap, conversationId, res.messages);
+        const ids = new Set(current.map((m) => m.id));
+        const older = page.messages.filter((m) => !ids.has(m.id));
+        set({
+          members: page.members,
+          messagesByConv: { ...snap.messagesByConv, [conversationId]: [...older, ...current] },
+          hasMoreBeforeByConv: { ...snap.hasMoreBeforeByConv, [conversationId]: page.messages.length >= 60 },
         });
-        const currentList = snap.messagesByConv[conversationId] || [];
-        const existingIds = new Set(currentList.map((m) => m.id));
-        const prepended = mapped.filter((m) => !existingIds.has(m.id));
-        set((s) => ({
-          members: { ...s.members, ...nextMembers },
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: [...prepended, ...currentList],
-          },
-          hasMoreBeforeByConv: {
-            ...s.hasMoreBeforeByConv,
-            [conversationId]: mapped.length >= 60,
-          },
-        }));
-        return prepended.length;
+        return older.length;
       } catch {
         return 0;
       } finally {
-        set((s) => ({
-          loadingOlderByConv: { ...s.loadingOlderByConv, [conversationId]: false },
-        }));
+        if (initial.sessionEpoch === get().sessionEpoch) {
+          set((s) => ({ loadingOlderByConv: { ...s.loadingOlderByConv, [conversationId]: false } }));
+        }
       }
     },
 
-    loadMessagesAround: async (conversationId, messageId) => {
-      const initial = get();
-      if (initial.isPreviewMode) return false;
-      try {
-        const res = await apiV1.listMessages(conversationId, {
-          around: messageId,
-          limit: 80,
-        });
-        const snap = get();
-        if (snap.currentUser?.id !== initial.currentUser?.id || !Array.isArray(res.messages) || res.messages.length === 0) {
-          return false;
-        }
-        const conv = snap.conversations[conversationId];
-        const nextMembers = { ...snap.members };
-        const mapped = res.messages.map((m) => {
-          const msg = mapRawMessage(conversationId, m, nextMembers, {
-            currentUserId: snap.currentUser?.id,
-            convKind: conv?.kind,
-            peerLastReadAt: conv?.peerLastReadAt,
-          });
-          backfillMemberFromMessage(nextMembers, msg);
-          return msg;
-        });
-        const currentList = snap.messagesByConv[conversationId] || [];
-        const byId = new Map<string, V1Message>();
-        for (const m of mapped) byId.set(m.id, m);
-        for (const m of currentList) {
-          if (!byId.has(m.id)) byId.set(m.id, m);
-        }
-        const merged = Array.from(byId.values()).sort((a, b) => {
-          const dt = Date.parse(a.createdAt) - Date.parse(b.createdAt);
-          if (Number.isFinite(dt) && dt !== 0) return dt;
-          return a.id.localeCompare(b.id);
-        });
-        set((s) => ({
-          members: { ...s.members, ...nextMembers },
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: merged,
-          },
-          hasMoreBeforeByConv: {
-            ...s.hasMoreBeforeByConv,
-            [conversationId]: true,
-          },
-        }));
-        return merged.some((m) => m.id === messageId);
-      } catch {
-        return false;
-      }
-    },
+    loadHistoryGap: (conversationId, after) => readHistoryWindow(conversationId, { after }),
 
-    markVisibleConversationRead: async (conversationId, messageId) => {
+    markVisibleConversationRead: async (conversationId, messageId, retry = true) => {
       const initial = get();
       const conversation = initial.conversations[conversationId];
       if (!initial.currentUser || initial.activeConversationId !== conversationId || !conversation ||
@@ -2734,7 +3017,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (alreadyAtOrBeyond) return;
 
       const existingReq = readRequests.get(conversationId);
-      if (existingReq) {
+      if (existingReq?.retryTimer) {
+        clearTimeout(existingReq.retryTimer);
+        readRequests.delete(conversationId);
+      } else if (existingReq) {
         existingReq.queuedMessageId = messageId;
         return;
       }
@@ -2751,32 +3037,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         if (get().currentUser?.id === initial.currentUser.id && readRequests.get(conversationId)?.token === token) {
           applyReadProjection(
             conversationId,
-            receipt.lastReadMessageId !== undefined ? receipt : { lastReadMessageId: messageId, ...receipt }
+            receipt.lastReadMessageId !== undefined ? receipt : { lastReadMessageId: messageId, ...receipt },
+            initial,
           );
         }
       } catch {
-        // Schedule one bounded retry if still on this conversation with unread messages.
-        if (readRequests.get(conversationId)?.token === token) {
+        // A retry may only advance to a row that was actually seen during this visit.
+        if (retry && readRequests.get(conversationId)?.token === token) {
           entry.retryTimer = setTimeout(() => {
+            if (readRequests.get(conversationId)?.token !== token) return;
+            readRequests.delete(conversationId);
             const snap = get();
-            if (
-              snap.currentUser?.id === initial.currentUser?.id &&
-              snap.activeConversationId === conversationId &&
+            if (snap.sessionEpoch === initial.sessionEpoch &&
+              snap.conversationEntry?.revision === initial.conversationEntry?.revision &&
+              snap.activeConversationId === conversationId && !snap.highlightedMessageId &&
               (snap.conversations[conversationId]?.unreadCount ?? 0) > 0 &&
-              snap.connectionStatus === "connected"
-            ) {
-              const latestAnchor = (snap.messagesByConv[conversationId] || [])
-                .filter(isReadAnchor)
-                .at(-1);
-              if (latestAnchor) {
-                void snap.markVisibleConversationRead(conversationId, latestAnchor.id);
-              }
+              snap.connectionStatus === "connected") {
+              void snap.markVisibleConversationRead(conversationId, entry.queuedMessageId || messageId, false);
             }
           }, 1800);
         }
       } finally {
         const current = readRequests.get(conversationId);
-        if (current?.token === token) {
+        if (current?.token === token && !current.retryTimer) {
           const queued = current.queuedMessageId;
           readRequests.delete(conversationId);
           if (succeeded && queued && queued !== messageId) {
@@ -2787,6 +3070,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     selectConversation: (conversationId) => {
+      if (get().activeConversationId !== conversationId) useLaneStore.getState().closeInspector();
       set((s) => ({
         activeConversationId: conversationId,
         conversationEntry: {
@@ -2798,7 +3082,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           lastMessageAt: s.conversations[conversationId]?.lastMessageAt,
         },
         highlightedMessageId: null,
+        historyTarget: null,
       }));
+      rememberConversation(get());
       if (!get().isPreviewMode) {
         void get().loadConversationMessages(conversationId);
       }
@@ -2806,581 +3092,242 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     jumpToMessage: (conversationId, messageId) => {
       const state = get();
-      if (state.activeConversationId !== conversationId) {
-        state.selectConversation(conversationId);
-      }
-      set({ highlightedMessageId: messageId });
-      const alreadyLoaded = (get().messagesByConv[conversationId] || []).some((m) => m.id === messageId);
-      if (!alreadyLoaded && !get().isPreviewMode) {
-        void get().loadMessagesAround(conversationId, messageId);
-      }
+      if (!state.conversations[conversationId] || !messageId) return;
+      if (state.activeConversationId !== conversationId) state.selectConversation(conversationId);
+      const local = get().messagesByConv[conversationId]?.find((m) => m.id === messageId);
+      const target: HistoryTarget = {
+        conversationId,
+        messageId,
+        state: local?.hiddenByCurrentUser ? "failed" : local ? "located" : "loading",
+      };
+      set({ historyTarget: target, highlightedMessageId: target.state === "failed" ? null : messageId });
+      if (target.state !== "loading") return;
+      void readHistoryWindow(conversationId, { target }).then((found) => {
+        if (!found && get().historyTarget === target) {
+          set({ historyTarget: { ...target, state: "failed" }, highlightedMessageId: null });
+        }
+      });
     },
 
     clearHighlightedMessage: () => set({ highlightedMessageId: null }),
+    dismissHistoryTarget: () => set({ historyTarget: null, highlightedMessageId: null }),
 
-    setDraft: (conversationId, text, replyToMessageId) => {
+    setDraft: (conversationId, value, replyToMessageId) => {
+      const { currentUser, isPreviewMode, conversations } = get();
+      if (!currentUser || !conversations[conversationId]) return;
+      const draft: DraftEntry = typeof value === "string" ? { text: value, replyToMessageId } : value;
       set((s) => {
         const next = { ...s.drafts };
-        if (!text.trim()) {
+        if (!draft.text && !draft.replyToMessageId) {
           delete next[conversationId];
         } else {
-          next[conversationId] = { text, replyToMessageId };
+          next[conversationId] = draft;
         }
         return { drafts: next };
       });
-      void saveWorkspaceDraft(conversationId, text, replyToMessageId);
+      if (!isPreviewMode) void saveWorkspaceDraft(
+        currentUser.id, conversationId, draft.text, draft.replyToMessageId, draft.mentions, draft.explicitMentionsOnly
+      );
     },
 
     setScrollTop: (conversationId, scrollTop) => {
+      const { currentUser, isPreviewMode, conversations } = get();
+      if (!currentUser || !conversations[conversationId]) return;
       set((s) => ({
         scrollTops: { ...s.scrollTops, [conversationId]: scrollTop },
       }));
-      void saveWorkspaceScroll(conversationId, scrollTop);
+      if (!isPreviewMode) void saveWorkspaceScroll(currentUser.id, conversationId, scrollTop);
     },
 
-    setEditingMessageId: (editingMessageId) => set({ editingMessageId }),
-
-    sendWorkspaceMessage: async (conversationId, text, replyToId, attachments) => {
-      const stateSnap = get();
-      const user = stateSnap.currentUser;
+    sendWorkspaceMessage: async (conversationId, text, replyToId, attachments, mentions, explicitMentionsOnly) => {
+      const state = get();
       const trimmed = text.trim();
-      const attList = attachments && attachments.length > 0 ? attachments : undefined;
-      if (!user || (!trimmed && !attList)) return;
-      const convSnap = stateSnap.conversations[conversationId];
-      const clientMessageId = `cli_${crypto.randomUUID()}`;
-      const tempId = `opt_${clientMessageId}`;
-      const displayPlain = trimmed || (attList ? "[文件]" : "");
-      const parsedBlocks = buildTextAndMentionBlocks(
-        trimmed,
-        convSnap,
-        stateSnap.members,
-        user.id
-      );
-      const optimisticBlocks: V1MessageBlock[] | undefined =
-        parsedBlocks.length > 0
-          ? (parsedBlocks.map((b) =>
-              b.type === "mention"
-                ? {
-                    type: "mention" as const,
-                    userId: String(b.userId),
-                    label: String(b.label),
-                  }
-                : { type: "text" as const, text: String(b.text) }
-            ) as V1MessageBlock[])
-          : undefined;
-
-      const optimistic: V1Message = {
-        id: tempId,
-        clientMessageId,
-        conversationId,
-        senderId: user.id,
-        senderName: user.displayName,
-        plainText: displayPlain,
-        blocks: optimisticBlocks,
-        replyToId,
-        createdAt: new Date().toISOString(),
-        status: "sending",
-        reactions: {},
-        attachments: attList,
-      };
-      set((s) => ({
-        messagesByConv: {
-          ...s.messagesByConv,
-          [conversationId]: [...(s.messagesByConv[conversationId] || []), optimistic],
-        },
-        conversations: s.conversations[conversationId]
-          ? {
-              ...s.conversations,
-              [conversationId]: {
-                ...s.conversations[conversationId],
-                lastMessageText: formatConversationPreviewText(displayPlain),
-                lastMessageAt: optimistic.createdAt,
-                lastMessageSenderId: user.id,
-                lastMessageSenderName: user.displayName,
-              },
-            }
-          : s.conversations,
-      }));
-      get().setDraft(conversationId, "");
-
-      if (get().isPreviewMode) {
-        const previewStatus = convSnap?.kind === "saved" ? "read" : "sent";
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: previewStatus } : m
-            ),
-          },
-          conversations: s.conversations[conversationId]
-            ? {
-                ...s.conversations,
-                [conversationId]: {
-                  ...s.conversations[conversationId],
-                  lastMessageText: formatConversationPreviewText(displayPlain),
-                  lastMessageAt: optimistic.createdAt,
-                  lastMessageSenderId: user.id,
-                  lastMessageSenderName: user.displayName,
-                },
-              }
-            : s.conversations,
-        }));
+      if (!trimmed && !attachments?.length) return;
+      if (unsafeMemberBroadcast({ text, mentions }, state.conversations[conversationId], state.currentUser?.id)) {
+        useEmoteStore.getState().showToast(BROADCAST_WARNING);
         return;
       }
-
-      try {
-        const requestBlocks: Array<Record<string, unknown>> = [...parsedBlocks];
-        for (const a of attList || []) {
-          if (a.id) {
-            requestBlocks.push({ type: "attachment", attachmentId: a.id });
-          }
-        }
-        const res = await apiV1.sendMessage(conversationId, trimmed, {
-          replyToMessageId: replyToId,
-          clientMessageId,
-          attachmentIds: attList?.map((a) => a.id),
-          blocks: requestBlocks.length > 0 ? requestBlocks : undefined,
-        });
-        const msgObj = (res.message || {}) as Record<string, unknown>;
-        const realId = msgObj.id ? String(msgObj.id) : tempId;
-        const latestState = get();
-        const latestConv = latestState.conversations[conversationId];
-        const serverMapped = msgObj.id
-          ? mapRawMessage(conversationId, msgObj, latestState.members, {
-              currentUserId: user.id,
-              convKind: latestConv?.kind,
-              peerLastReadAt: latestConv?.peerLastReadAt,
-            })
-          : null;
-        const finalStatus = computeOwnMessageStatus(
-          latestConv?.kind,
-          latestConv?.peerLastReadAt,
-          serverMapped?.createdAt || optimistic.createdAt
-        );
-        set((s) => {
-          const list = s.messagesByConv[conversationId] || [];
-          const alreadyDeliveredByWs = list.some((m) => m.id === realId && m.id !== tempId);
-          const nextList = alreadyDeliveredByWs
-            ? list.filter((m) => m.id !== tempId)
-            : list.map((m) =>
-                m.id === tempId
-                  ? serverMapped
-                    ? { ...serverMapped, status: finalStatus }
-                    : { ...m, id: realId, status: finalStatus }
-                  : m
-              );
-          return {
-            messagesByConv: {
-              ...s.messagesByConv,
-              [conversationId]: nextList,
-            },
-            conversations: s.conversations[conversationId]
-              ? {
-                  ...s.conversations,
-                  [conversationId]: {
-                    ...s.conversations[conversationId],
-                    lastMessageText: formatConversationPreviewText(
-                      serverMapped?.plainText || displayPlain
-                    ),
-                    lastMessageAt: optimistic.createdAt,
-                    lastMessageSenderId: user.id,
-                    lastMessageSenderName: user.displayName,
-                  },
-                }
-              : s.conversations,
-          };
-        });
-      } catch (err) {
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: "failed" } : m
-            ),
-          },
-        }));
-        useEmoteStore
-          .getState()
-          .showToast(err instanceof Error ? err.message : "发送消息失败，请稍后重试");
-      }
+      const leading = text.length - text.trimStart().length;
+      const blocks = buildTextAndMentionBlocks(
+        trimmed, state.conversations[conversationId], state.members, state.currentUser?.id,
+        mentions?.map((item) => ({ ...item, start: item.start - leading })), explicitMentionsOnly
+      );
+      await queueWorkspaceMessage(
+        conversationId, trimmed || "[文件]", blocks, replyToId, attachments?.length ? attachments : undefined
+      );
     },
 
     sendCustomSticker: async (conversationId, customEmoteId, replyToId) => {
-      const user = get().currentUser;
-      const cleanedId = customEmoteId.trim();
-      if (!user || !cleanedId) return;
-      const shortcode = cleanedId.startsWith("custom:") ? cleanedId : `custom:${cleanedId}`;
-      const clientMessageId = `cli_${crypto.randomUUID()}`;
-      const tempId = `opt_${clientMessageId}`;
-      const stickerBlock: V1MessageBlock = { type: "emoji", shortcode };
-      const optimistic: V1Message = {
-        id: tempId,
-        clientMessageId,
-        conversationId,
-        senderId: user.id,
-        senderName: user.displayName,
-        plainText: "[表情]",
-        blocks: [stickerBlock],
-        replyToId,
-        createdAt: new Date().toISOString(),
-        status: "sending",
-        reactions: {},
-      };
-      set((s) => ({
-        messagesByConv: {
-          ...s.messagesByConv,
-          [conversationId]: [...(s.messagesByConv[conversationId] || []), optimistic],
-        },
-        conversations: s.conversations[conversationId]
-          ? {
-              ...s.conversations,
-              [conversationId]: {
-                ...s.conversations[conversationId],
-                lastMessageText: "[表情]",
-                lastMessageAt: optimistic.createdAt,
-                lastMessageSenderId: user.id,
-                lastMessageSenderName: user.displayName,
-              },
-            }
-          : s.conversations,
-      }));
-
-      if (get().isPreviewMode) {
-        const previewStatus =
-          get().conversations[conversationId]?.kind === "saved" ? "read" : "sent";
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: previewStatus } : m
-            ),
-          },
-        }));
-        return;
-      }
-
-      try {
-        const res = await apiV1.sendMessage(conversationId, "[表情]", {
-          replyToMessageId: replyToId,
-          clientMessageId,
-          blocks: [{ type: "emoji", shortcode }],
-        });
-        const msgObj = (res.message || {}) as Record<string, unknown>;
-        const realId = msgObj.id ? String(msgObj.id) : tempId;
-        const latestState = get();
-        const latestConv = latestState.conversations[conversationId];
-        const serverMapped = msgObj.id
-          ? mapRawMessage(conversationId, msgObj, latestState.members, {
-              currentUserId: user.id,
-              convKind: latestConv?.kind,
-              peerLastReadAt: latestConv?.peerLastReadAt,
-            })
-          : null;
-        const finalStatus = computeOwnMessageStatus(
-          latestConv?.kind,
-          latestConv?.peerLastReadAt,
-          serverMapped?.createdAt || optimistic.createdAt
-        );
-        set((s) => {
-          const list = s.messagesByConv[conversationId] || [];
-          const alreadyDeliveredByWs = list.some((m) => m.id === realId && m.id !== tempId);
-          const nextList = alreadyDeliveredByWs
-            ? list.filter((m) => m.id !== tempId)
-            : list.map((m) =>
-                m.id === tempId
-                  ? serverMapped
-                    ? { ...serverMapped, status: finalStatus }
-                    : { ...m, id: realId, status: finalStatus }
-                  : m
-              );
-          return {
-            messagesByConv: { ...s.messagesByConv, [conversationId]: nextList },
-            conversations: s.conversations[conversationId]
-              ? {
-                  ...s.conversations,
-                  [conversationId]: {
-                    ...s.conversations[conversationId],
-                    lastMessageText: "[表情]",
-                    lastMessageAt: optimistic.createdAt,
-                    lastMessageSenderId: user.id,
-                    lastMessageSenderName: user.displayName,
-                  },
-                }
-              : s.conversations,
-          };
-        });
-      } catch (err) {
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: "failed" } : m
-            ),
-          },
-        }));
-        useEmoteStore
-          .getState()
-          .showToast(err instanceof Error ? err.message : "贴纸发送失败，请稍后重试");
-      }
+      const id = customEmoteId.trim();
+      if (!id) return;
+      const shortcode = id.startsWith("custom:") ? id : `custom:${id}`;
+      await queueWorkspaceMessage(conversationId, "[表情]", [{ type: "emoji", shortcode }], replyToId);
     },
 
     sendStickerPackShare: async (conversationId, share) => {
-      const user = get().currentUser;
-      if (!user || !share?.id) return;
-      const clientMessageId = `cli_${crypto.randomUUID()}`;
-      const tempId = `opt_${clientMessageId}`;
-      const displayPlain = `[表情包] ${share.name}`;
-      const shareBlock: V1MessageBlock = {
-        type: "emote_collection",
-        shareId: share.id,
-        share,
-      };
-      const optimistic: V1Message = {
-        id: tempId,
-        clientMessageId,
-        conversationId,
-        senderId: user.id,
-        senderName: user.displayName,
-        plainText: displayPlain,
-        blocks: [shareBlock],
-        createdAt: new Date().toISOString(),
-        status: "sending",
-        reactions: {},
-      };
-      set((s) => ({
+      if (!share?.id) return false;
+      return queueWorkspaceMessage(conversationId, `[表情包] ${share.name}`, [
+        { type: "emote_collection", shareId: share.id, share },
+      ]);
+    },
+
+    retryWorkspaceMessage: async (conversationId, messageId) => {
+      const state = get();
+      const list = state.messagesByConv[conversationId] || [];
+      const message = list.find((m) => m.id === messageId);
+      if (!state.conversations[conversationId] || state.isPreviewMode ||
+          message?.status !== "failed" || message.senderId !== state.currentUser?.id ||
+          !message.clientMessageId || message.id !== `opt_${message.clientMessageId}`) return;
+      set({
         messagesByConv: {
-          ...s.messagesByConv,
-          [conversationId]: [...(s.messagesByConv[conversationId] || []), optimistic],
+          ...state.messagesByConv,
+          [conversationId]: list.map((m) => m.id === messageId ? { ...m, status: "sending" } : m),
         },
-        conversations: s.conversations[conversationId]
-          ? {
-              ...s.conversations,
-              [conversationId]: {
-                ...s.conversations[conversationId],
-                lastMessageText: displayPlain,
-                lastMessageAt: optimistic.createdAt,
-                lastMessageSenderId: user.id,
-                lastMessageSenderName: user.displayName,
-              },
-            }
-          : s.conversations,
-      }));
+      });
+      await deliverWorkspaceMessage(message);
+    },
 
-      if (get().isPreviewMode) {
-        const previewStatus =
-          get().conversations[conversationId]?.kind === "saved" ? "read" : "sent";
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: previewStatus } : m
-            ),
-          },
-        }));
-        return;
-      }
-
+    reviewWorkspaceEdit: async (opened) => {
+      const { conversationId, id } = opened;
+      const state = get();
+      if (!state.currentUser || state.currentUser.id !== opened.senderId || !state.conversations[conversationId]) return;
+      const currentRevision = () => {
+        const current = get().messagesByConv[conversationId]?.find((item) => item.id === id);
+        return current && !current.recalledAt && !current.hiddenByCurrentUser &&
+          compareEditRevision(current.editedAt, opened.editedAt) > 0 ? current : undefined;
+      };
+      const projected = currentRevision();
+      if (projected || state.isPreviewMode) return projected;
+      // A 409 can arrive before the socket catches up. Fetch just the source
+      // being reviewed without moving the timeline or marking other rows read.
       try {
-        const res = await apiV1.sendMessage(conversationId, displayPlain, {
-          clientMessageId,
-          blocks: [{ type: "emote_collection", shareId: share.id }],
-        });
-        const msgObj = (res.message || {}) as Record<string, unknown>;
-        const realId = msgObj.id ? String(msgObj.id) : tempId;
-        const latestState = get();
-        const latestConv = latestState.conversations[conversationId];
-        const serverMapped = msgObj.id
-          ? mapRawMessage(conversationId, msgObj, latestState.members, {
-              currentUserId: user.id,
-              convKind: latestConv?.kind,
-              peerLastReadAt: latestConv?.peerLastReadAt,
-            })
-          : null;
-        const finalStatus = computeOwnMessageStatus(
-          latestConv?.kind,
-          latestConv?.peerLastReadAt,
-          serverMapped?.createdAt || optimistic.createdAt
-        );
-        set((s) => {
-          const list = s.messagesByConv[conversationId] || [];
-          const alreadyDeliveredByWs = list.some((m) => m.id === realId && m.id !== tempId);
-          const nextList = alreadyDeliveredByWs
-            ? list.filter((m) => m.id !== tempId)
-            : list.map((m) =>
-                m.id === tempId
-                  ? serverMapped
-                    ? { ...serverMapped, status: finalStatus }
-                    : { ...m, id: realId, status: finalStatus }
-                  : m
-              );
-          return {
-            messagesByConv: { ...s.messagesByConv, [conversationId]: nextList },
-            conversations: s.conversations[conversationId]
-              ? {
-                  ...s.conversations,
-                  [conversationId]: {
-                    ...s.conversations[conversationId],
-                    lastMessageText: displayPlain,
-                    lastMessageAt: optimistic.createdAt,
-                    lastMessageSenderId: user.id,
-                    lastMessageSenderName: user.displayName,
-                  },
-                }
-              : s.conversations,
-          };
-        });
+        const page = await apiV1.listMessages(conversationId, { around: id, limit: 10 });
+        const latest = get();
+        if (latest.sessionEpoch !== state.sessionEpoch || !latest.conversations[conversationId]) return;
+        const message = page.messages?.find((row) => row.id === id);
+        if (message && (!message.conversationId || message.conversationId === conversationId)) {
+          latest.applyRealtimeEvent({ type: "message.edited", conversationId, payload: { message } });
+        }
+        return currentRevision();
       } catch {
-        set((s) => ({
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-              m.id === tempId ? { ...m, status: "failed" } : m
-            ),
-          },
-        }));
+        return;
       }
     },
 
-    editWorkspaceMessage: async (conversationId, messageId, newText) => {
-      const trimmed = newText.trim();
-      if (!trimmed) return;
-      const prevMessages = get().messagesByConv[conversationId] || [];
-      const prevTarget = prevMessages.find((m) => m.id === messageId);
-      const editedAt = new Date().toISOString();
-      const updatedBlocks: V1MessageBlock[] = [{ type: "text", text: trimmed }];
-      set((s) => {
-        const list = (s.messagesByConv[conversationId] || []).map((m) =>
-          m.id === messageId
-            ? {
-                ...m,
-                plainText: trimmed,
-                blocks: updatedBlocks,
-                editedAt,
-              }
-            : m
-        );
-        const isLast = list[list.length - 1]?.id === messageId;
-        const prevConv = s.conversations[conversationId];
-        return {
-          editingMessageId: null,
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: list,
-          },
-          conversations:
-            prevConv && isLast
-              ? {
-                  ...s.conversations,
-                  [conversationId]: {
-                    ...prevConv,
-                    lastMessageText: formatConversationPreviewText(trimmed),
-                  },
-                }
-              : s.conversations,
-        };
-      });
-      if (!get().isPreviewMode) {
-        try {
-          await apiV1.editMessage(messageId, trimmed);
-        } catch (err) {
-          if (prevTarget) {
-            set((s) => ({
-              messagesByConv: {
-                ...s.messagesByConv,
-                [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-                  m.id === messageId ? prevTarget : m
-                ),
-              },
-            }));
-          }
-          useEmoteStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : "编辑消息失败，请稍后重试");
+    editWorkspaceMessage: async (conversationId, messageId, newText, context) => {
+      const state = get();
+      const target = state.messagesByConv[conversationId]?.find((m) => m.id === messageId);
+      if (!newText.trim() || !target || target.recalledAt || target.hiddenByCurrentUser ||
+          target.senderId !== state.currentUser?.id || !canEditMessageBody(target) ||
+          target.status === "sending" || target.status === "failed") return false;
+      const fail = (message: string) => {
+        if (get().sessionEpoch === state.sessionEpoch) {
+          (context?.onError ?? useEmoteStore.getState().showToast)(message);
         }
+        return false;
+      };
+      const opened = context?.target ?? target;
+      if (opened.id !== messageId || opened.conversationId !== conversationId ||
+          compareEditRevision(opened.editedAt, target.editedAt) !== 0) {
+        return fail(MESSAGE_EDIT_CONFLICT);
       }
+      const edit = prepareMessageEdit(target, { text: newText, mentions: context?.mentions });
+      if ("error" in edit) return fail(edit.error);
+      const { plainText, blocks } = edit;
+      let editedAt: string | undefined;
+      let preview = plainText;
+      try {
+        if (!state.isPreviewMode) {
+          const response = await apiV1.editMessage(messageId, plainText, {
+            expectedEditedAt: opened.editedAt || "", ...(blocks && { blocks }),
+          });
+          if (!response.ok) return fail("编辑未保存。内容已保留，请重试。");
+          editedAt = response.editedAt;
+          preview = response.plainText ?? plainText;
+        }
+      } catch (err) {
+        if (err instanceof ApiClientError && err.code === "v1.message_changed") return fail(MESSAGE_EDIT_CONFLICT);
+        return fail("编辑未保存。内容已保留，请重试。");
+      }
+      const latest = get();
+      if (latest.sessionEpoch !== state.sessionEpoch || !latest.conversations[conversationId]) return false;
+      const list = latest.messagesByConv[conversationId] || [];
+      const current = list.find((m) => m.id === messageId);
+      if (!current || current.recalledAt || current.hiddenByCurrentUser) return false;
+      const moved = compareEditRevision(current.editedAt, target.editedAt) !== 0;
+      if (editedAt) {
+        const order = compareEditRevision(editedAt, current.editedAt);
+        if (order < 0) return fail(MESSAGE_EDIT_CONFLICT);
+        if (!order && moved) {
+          if (current.blocks?.length) return true;
+          // Same revision, but the socket only supplied the bounded preview.
+          preview = current.plainText || preview;
+          editedAt = current.editedAt;
+        }
+      } else if (moved) {
+        // A socket projection can beat PATCH. Legacy responses have no
+        // revision, so compare the source with recipient IDs, never previews.
+        const projected = prepareMessageEdit(current, messageDraft(current));
+        const same = "plainText" in projected && projected.plainText === plainText &&
+          JSON.stringify(projected.blocks ?? [{ type: "text", text: plainText }]) ===
+          JSON.stringify(blocks ?? [{ type: "text", text: plainText }]);
+        return same || fail(MESSAGE_EDIT_CONFLICT);
+      }
+      const edited: V1Message = {
+        ...current,
+        plainText: preview,
+        blocks: blocks ?? [{ type: "text", text: plainText }],
+        editedAt: editedAt || current.editedAt,
+        editedLocally: !editedAt,
+      };
+      set({
+        messagesByConv: {
+          ...latest.messagesByConv,
+          [conversationId]: list.map((m) => m.id === messageId ? edited : m),
+        },
+        ...(isSummaryMessage(latest.conversations[conversationId], list, messageId) ? {
+          conversations: {
+            ...latest.conversations,
+            [conversationId]: {
+              ...latest.conversations[conversationId],
+              lastMessageText: formatConversationPreviewText(preview),
+            },
+          },
+        } : {}),
+      });
+      return true;
     },
 
     recallWorkspaceMessage: async (conversationId, messageId) => {
+      const { sessionEpoch } = get();
       const prevMessages = get().messagesByConv[conversationId] || [];
       const prevTarget = prevMessages.find((m) => m.id === messageId);
-      if (!prevTarget) return;
-      const isOwn = Boolean(
-        get().currentUser?.id && prevTarget.senderId === get().currentUser?.id
-      );
-      const savedText = prevTarget.plainText?.trim() || "";
-      const savedDraft: RecalledDraftEntry | undefined =
-        isOwn &&
-        savedText &&
-        savedText !== "[文件]" &&
-        savedText !== "[表情]" &&
-        !savedText.startsWith("[表情包]")
-          ? { text: savedText, replyToId: prevTarget.replyToId }
-          : undefined;
-      const recalledAt = new Date().toISOString();
-
-      set((s) => {
-        const list = (s.messagesByConv[conversationId] || []).map((m) =>
-          m.id === messageId
-            ? {
-                ...m,
-                recalledAt,
-                blocks: [],
-                reactions: {},
-                attachments: undefined,
-                card: undefined,
-                cardReferences: undefined,
-                replyToId: undefined,
-              }
-            : m
-        );
-        const isLast = list[list.length - 1]?.id === messageId;
-        const prevConv = s.conversations[conversationId];
-        return {
-          editingMessageId: s.editingMessageId === messageId ? null : s.editingMessageId,
-          recalledDrafts: savedDraft
-            ? { ...s.recalledDrafts, [messageId]: savedDraft }
-            : s.recalledDrafts,
-          messagesByConv: {
-            ...s.messagesByConv,
-            [conversationId]: list,
-          },
-          conversations:
-            prevConv && isLast
-              ? {
-                  ...s.conversations,
-                  [conversationId]: {
-                    ...prevConv,
-                    lastMessageText: isOwn
-                      ? "你撤回了一条消息"
-                      : `${prevTarget.senderName} 撤回了一条消息`,
-                    lastMessageSenderId: undefined,
-                    lastMessageSenderName: undefined,
-                  },
-                }
-              : s.conversations,
-        };
-      });
-
+      if (!prevTarget || prevTarget.recalledAt || prevTarget.status === "sending" || prevTarget.status === "failed") return;
       if (!get().isPreviewMode) {
         try {
           await apiV1.recallMessage(messageId);
         } catch (err) {
-          set((s) => ({
-            messagesByConv: {
-              ...s.messagesByConv,
-              [conversationId]: (s.messagesByConv[conversationId] || []).map((m) =>
-                m.id === messageId ? prevTarget : m
-              ),
-            },
-          }));
-          useEmoteStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : "撤回消息失败，请稍后重试");
+          if (get().sessionEpoch === sessionEpoch) {
+            useEmoteStore.getState().showToast(err instanceof Error ? err.message : "撤回消息失败，请稍后重试");
+          }
+          return;
         }
+        if (get().sessionEpoch !== sessionEpoch || !get().conversations[conversationId]) return;
       }
+      const isOwn = Boolean(
+        get().currentUser?.id && prevTarget.senderId === get().currentUser?.id
+      );
+      const source = isOwn && canEditMessageBody(prevTarget) ? recalledMessageDraft(prevTarget) : undefined;
+      const savedDraft: RecalledDraftEntry | undefined = source?.text
+        ? { text: source.text, replyToId: source.replyToMessageId, mentions: source.mentions } : undefined;
+      applyMessageRecall(messageId, conversationId, new Date().toISOString(), { authorId: prevTarget.senderId });
+      if (savedDraft) set((s) => ({
+        recalledDrafts: { ...s.recalledDrafts, [messageId]: savedDraft },
+      }));
     },
 
     toggleReaction: async (conversationId, messageId, emoji) => {
+      const { sessionEpoch } = get();
       const normalizedKey = normalizeReactionEmoteKey(emoji);
       if (!normalizedKey) return;
       const myUserId = get().currentUser?.id;
@@ -3422,6 +3369,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         try {
           await apiV1.reactToMessage(messageId, normalizedKey);
         } catch {
+          if (get().sessionEpoch !== sessionEpoch) return;
           if (prevReactions) {
             set((s) => ({
               messagesByConv: {
@@ -3436,63 +3384,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
     },
 
-    togglePinMessage: async (conversationId, messageId) => {
-      const conv = get().conversations[conversationId];
-      if (!conv) return;
-      const isPinned = conv.pinnedMessageIds.includes(messageId);
-      const nextPins = isPinned
-        ? conv.pinnedMessageIds.filter((id) => id !== messageId)
-        : [messageId, ...conv.pinnedMessageIds];
-
-      set((s) => ({
-        conversations: {
-          ...s.conversations,
-          [conversationId]: { ...conv, pinnedMessageIds: nextPins },
-        },
-      }));
-      if (get().isPreviewMode) return;
-      if (isPinned) {
-        await apiV1.unpinMessage(conversationId, messageId);
-      } else {
-        await apiV1.pinMessage(conversationId, messageId);
-      }
-    },
-
-    togglePinConversation: async (conversationId) => {
-      const state = get();
-      const conv = state.conversations[conversationId];
-      if (!conv || conv.kind === "saved") return;
-      const isPinned = state.pinnedConversationIds.includes(conversationId);
-      const nextPinned = isPinned
-        ? state.pinnedConversationIds.filter((id) => id !== conversationId)
-        : [conversationId, ...state.pinnedConversationIds];
-      const nextPrefs = {
-        ...state.userPreferences,
-        pinnedConversationIds: nextPinned,
-      };
-      set({
-        pinnedConversationIds: nextPinned,
-        userPreferences: nextPrefs,
-      });
-      if (!state.isPreviewMode) {
-        await apiV1.savePreferences(nextPrefs).catch(() => {});
-      }
-    },
-
-    updateUserPreferences: async (patch) => {
-      const state = get();
-      const nextPrefs = {
-        ...state.userPreferences,
-        ...patch,
-      };
-      set({ userPreferences: nextPrefs });
-      saveBootstrapShellCache(get());
-      if (!state.isPreviewMode) {
-        await apiV1.savePreferences(nextPrefs).catch(() => {});
-      }
-    },
+    togglePinMessage: pinWrites.togglePinMessage,
+    togglePinConversation: pinWrites.togglePinConversation,
+    updateUserPreferences: pinWrites.updateUserPreferences,
 
     createGroup: async (title, memberIds, avatar) => {
+      const { sessionEpoch } = get();
       const trimmedTitle = title.trim();
       const peers = Array.from(new Set(memberIds.filter(Boolean)));
       if (!trimmedTitle || peers.length === 0) return null;
@@ -3532,6 +3429,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
 
       const res = await apiV1.createGroupConversation(trimmedTitle, peers, avatar);
+      if (get().sessionEpoch !== sessionEpoch) return null;
       const convObj = (res.conversation || res) as Record<string, unknown>;
       const newId = String(convObj.id || "");
       if (!newId) {
@@ -3613,6 +3511,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (state.isPreviewMode) return;
 
       const res = await apiV1.updateGroupConversation(conversationId, patch);
+      if (get().sessionEpoch !== state.sessionEpoch || !get().conversations[conversationId]) return;
       const convObj = res.conversation;
       if (convObj && typeof convObj === "object") {
         set((s) => {
@@ -3649,12 +3548,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     uploadGroupAvatar: async (conversationId, file) => {
+      const { sessionEpoch } = get();
       if (get().isPreviewMode) {
         const blobUrl = URL.createObjectURL(file);
         await get().updateGroupProfile(conversationId, { avatar: blobUrl });
         return;
       }
-      const uploaded = await apiV1.uploadWorkspaceFile(conversationId, file);
+      const uploaded = await apiV1.uploadWorkspaceFile(conversationId, file, groupAvatarSession.signal);
+      if (get().sessionEpoch !== sessionEpoch || !get().conversations[conversationId]) return;
       if (typeof uploaded.usedToday === "number") {
         set({ quotaUsedBytes: uploaded.usedToday });
       }
@@ -3682,6 +3583,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (state.isPreviewMode) return;
 
       const res = await apiV1.addGroupMembers(conversationId, cleaned);
+      if (get().sessionEpoch !== state.sessionEpoch || !get().conversations[conversationId]) return;
       const convObj = res.conversation;
       if (convObj && typeof convObj === "object") {
         set((s) => {
@@ -3727,8 +3629,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       try {
         await apiV1.removeGroupMember(conversationId, userId);
-        void get().loadConversationMessages(conversationId);
+        if (get().sessionEpoch === state.sessionEpoch) void get().loadConversationMessages(conversationId);
       } catch (err) {
+        if (get().sessionEpoch !== state.sessionEpoch || !get().conversations[conversationId]) return;
         set((s) => ({
           conversations: {
             ...s.conversations,
@@ -3746,20 +3649,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       if (!state.isPreviewMode) {
         await apiV1.leaveGroupConversation(conversationId);
+        if (get().sessionEpoch !== state.sessionEpoch || !get().conversations[conversationId]) return;
       }
 
-      set((s) => {
-        const nextConversations = { ...s.conversations };
-        delete nextConversations[conversationId];
-        const nextOrder = s.conversationOrder.filter((id) => id !== conversationId);
-        return {
-          conversations: nextConversations,
-          conversationOrder: nextOrder,
-          pinnedConversationIds: s.pinnedConversationIds.filter((id) => id !== conversationId),
-          activeConversationId:
-            s.activeConversationId === conversationId ? nextOrder[0] || null : s.activeConversationId,
-        };
-      });
+      removeConversation(conversationId);
     },
 
     forwardMessage: async (messageIds, targetConversationId) => {
@@ -3767,125 +3660,73 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       await apiV1.forwardMessages(messageIds, targetConversationId);
     },
 
-    loadThread: async (rootMessageId) => {
-      if (get().isPreviewMode) return;
-      const res = await apiV1.getThread(rootMessageId);
-      set((s) => ({
-        threadsByRootId: {
-          ...s.threadsByRootId,
-          [rootMessageId]: res,
-        },
-      }));
+    loadThread: async (rootMessageId, signal, conversationId) => {
+      const initial = get();
+      if (initial.isPreviewMode) return;
+      if (initial.recalledMessageIds.has(rootMessageId)) return;
+      const baseline = initial.threadsByRootId[rootMessageId]?.replies || [];
+      const view = await apiV1.getThread(rootMessageId, signal);
+      const state = get();
+      if (signal?.aborted || state.sessionEpoch !== initial.sessionEpoch || state.recalledMessageIds.has(rootMessageId)) return;
+      if (view.rootMessageId !== rootMessageId || !Array.isArray(view.replies) ||
+        (conversationId && !state.conversations[conversationId]) ||
+        view.replies.some((r) => r.threadRootId !== rootMessageId || !state.conversations[r.conversationId] ||
+          (conversationId && r.conversationId !== conversationId))) {
+        throw new Error("话题已不可用");
+      }
+      // A send can finish between reading the thread and receiving its response.
+      const seen = new Set([...baseline, ...view.replies].map((r) => r.id));
+      const pending = state.threadsByRootId[rootMessageId]?.replies.filter((r) => !seen.has(r.id)) || [];
+      const received = pending.length ? [...view.replies, ...pending] : view.replies;
+      const replies = received.filter((reply) => !state.recalledMessageIds.has(reply.id));
+      set({ threadsByRootId: {
+        ...state.threadsByRootId,
+        [rootMessageId]: { ...view, replyCount: replies.length, replies },
+      } });
     },
 
     sendThreadReply: async (rootMessageId, text, alsoSendToChannel) => {
-      if (get().isPreviewMode) {
-        const user = get().currentUser;
-        const convId = get().activeConversationId || "conv_arch";
-        const reply: ThreadReplyItem = {
-          id: `tr_${crypto.randomUUID().slice(0, 8)}`,
-          conversationId: convId,
-          threadRootId: rootMessageId,
-          alsoSendToChannel,
-          authorId: user?.id || "usr_owner_1",
-          authorName: user?.displayName || "我",
-          plainText: text,
-          createdAt: new Date().toISOString(),
-        };
-        set((s) => {
-          const existing = s.threadsByRootId[rootMessageId] || {
-            rootMessageId,
-            replyCount: 0,
-            replies: [],
-          };
-          const nextCount = existing.replyCount + 1;
-          const convMsgs = s.messagesByConv[convId];
-          return {
-            messagesByConv: convMsgs
-              ? {
-                  ...s.messagesByConv,
-                  [convId]: convMsgs.map((m) =>
-                    m.id === rootMessageId
-                      ? {
-                          ...m,
-                          threadReplyCount: Math.max((m.threadReplyCount || 0) + 1, nextCount),
-                          threadLastRepliedAt: reply.createdAt,
-                          threadPreviewReplies: [
-                            ...(m.threadPreviewReplies || []),
-                            {
-                              id: reply.id,
-                              authorId: reply.authorId,
-                              authorName: reply.authorName,
-                              plainText: reply.plainText,
-                              createdAt: reply.createdAt,
-                            },
-                          ].slice(-3),
-                        }
-                      : m
-                  ),
-                }
-              : s.messagesByConv,
-            threadsByRootId: {
-              ...s.threadsByRootId,
-              [rootMessageId]: {
-                ...existing,
-                replyCount: nextCount,
-                replies: [...existing.replies, reply],
-              },
-            },
-          };
-        });
-        return;
+      const initial = get();
+      if (initial.recalledMessageIds.has(rootMessageId)) throw new Error("话题已不可用");
+      const reply = initial.isPreviewMode ? {
+        id: "tr_" + crypto.randomUUID().slice(0, 8),
+        conversationId: initial.activeConversationId || "",
+        threadRootId: rootMessageId,
+        alsoSendToChannel,
+        authorId: initial.currentUser?.id || "",
+        authorName: initial.currentUser?.displayName || "我",
+        plainText: text.trim(),
+        createdAt: new Date().toISOString(),
+      } : await apiV1.replyThread(rootMessageId, text.trim(), alsoSendToChannel);
+      const state = get();
+      if (state.sessionEpoch !== initial.sessionEpoch) return;
+      if (sourceRecalled(state.recalledMessageIds, reply.id, rootMessageId)) return;
+      if (!reply.id || reply.threadRootId !== rootMessageId || !state.conversations[reply.conversationId]) {
+        throw new Error("话题已不可用");
       }
-      const reply: ThreadReplyItem = await apiV1.replyThread(
-        rootMessageId,
-        text,
-        alsoSendToChannel
-      );
-      set((s) => {
-        const existing = s.threadsByRootId[rootMessageId] || {
-          rootMessageId,
-          replyCount: 0,
-          replies: [],
-        };
-        const nextCount = existing.replyCount + 1;
-        const convMsgs = s.messagesByConv[reply.conversationId];
-        const updatedMessagesByConv = convMsgs
-          ? {
-              ...s.messagesByConv,
-              [reply.conversationId]: convMsgs.map((m) =>
-                m.id === rootMessageId
-                  ? {
-                      ...m,
-                      threadReplyCount: Math.max((m.threadReplyCount || 0) + 1, nextCount),
-                      threadLastRepliedAt: reply.createdAt,
-                      threadPreviewReplies: [
-                        ...(m.threadPreviewReplies || []),
-                        {
-                          id: reply.id,
-                          authorId: reply.authorId,
-                          authorName:
-                            s.members[reply.authorId]?.displayName || reply.authorName || "我",
-                          plainText: reply.plainText,
-                          createdAt: reply.createdAt,
-                        },
-                      ].slice(-3),
-                    }
-                  : m
-              ),
-            }
-          : s.messagesByConv;
+      const existing = state.threadsByRootId[rootMessageId];
+      if (existing?.replies.some((item) => item.id === reply.id)) return;
+      const replies = [...(existing?.replies || []), reply];
+      const list = state.messagesByConv[reply.conversationId];
+      const messages = list?.map((message) => {
+        if (message.id !== rootMessageId || message.threadPreviewReplies?.some((item) => item.id === reply.id)) return message;
         return {
-          messagesByConv: updatedMessagesByConv,
-          threadsByRootId: {
-            ...s.threadsByRootId,
-            [rootMessageId]: {
-              ...existing,
-              replyCount: nextCount,
-              replies: [...existing.replies, reply],
-            },
-          },
+          ...message,
+          threadReplyCount: Math.max((message.threadReplyCount || 0) + 1, replies.length),
+          threadLastRepliedAt: reply.createdAt,
+          threadPreviewReplies: [...(message.threadPreviewReplies || []), {
+            id: reply.id, authorId: reply.authorId,
+            authorName: state.members[reply.authorId]?.displayName || reply.authorName || "我",
+            plainText: reply.plainText, createdAt: reply.createdAt,
+          }].slice(-3),
         };
+      });
+      set({
+        messagesByConv: messages ? { ...state.messagesByConv, [reply.conversationId]: messages } : state.messagesByConv,
+        threadsByRootId: {
+          ...state.threadsByRootId,
+          [rootMessageId]: { ...existing, rootMessageId, replyCount: replies.length, replies },
+        },
       });
     },
 
@@ -3895,14 +3736,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     createP2PRoom: async () => {
-      teardownP2PTransport();
+      const epoch = resetPrivateRoom();
+      privateRoomAccount = get().currentUser?.id;
+      scrubP2PRoomFromUrl("/direct");
       const keyStr = await generateRoomKeyString();
       const { key, fingerprint } = await deriveAesKey(keyStr);
+      if (get().p2pSessionEpoch !== epoch) return "";
 
       if (get().isPreviewMode) {
         const previewId = crypto.randomUUID().slice(0, 12);
         const shareUrl = buildP2PShareUrl(previewId, keyStr);
-        window.history.replaceState(null, "", `/direct/${previewId}#k=${keyStr}`);
         set({
           p2pAesKey: key,
           p2pRoom: {
@@ -3920,14 +3763,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       try {
         const created = await createRemoteP2PRoom();
+        if (get().p2pSessionEpoch !== epoch) return "";
+        // AppV1 projects the invite into the URL only while its chat is visible.
         const shareUrl = buildP2PShareUrl(created.roomId, keyStr);
-        activeP2PRoomToken = `${created.roomId}#${keyStr}`;
-        activeP2PJoinPromise = null;
-        window.history.replaceState(
-          null,
-          "",
-          `/direct/${encodeURIComponent(created.roomId)}#k=${keyStr}`
-        );
+        privateRoomAccount = get().currentUser?.id ?? privateRoomAccount;
         set({
           p2pAesKey: key,
           p2pRoom: {
@@ -3944,8 +3783,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         wireP2PSession(created.roomId, key);
         return shareUrl;
       } catch (err) {
-        activeP2PRoomToken = "";
-        activeP2PJoinPromise = null;
+        if (get().p2pSessionEpoch !== epoch) return "";
         const errorMessage =
           err instanceof Error
             ? err.message
@@ -3968,101 +3806,59 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     joinP2PRoom: async (roomId, keyStr) => {
-      const targetToken = `${roomId}#${keyStr}`;
-      if (activeP2PRoomToken === targetToken) {
-        if (activeP2PJoinPromise) {
-          return activeP2PJoinPromise;
-        }
-        const existingStatus = get().p2pRoom?.status;
-        if (
-          get().isPreviewMode ||
-          (activeP2PTransport &&
-            existingStatus &&
-            existingStatus !== "disconnected" &&
-            existingStatus !== "error")
-        ) {
-          return;
-        }
+      cancelP2PInvite();
+      const revision = inviteRevision;
+      const { p2pAesKey: previousKey, p2pRoom } = get();
+      const shareUrl = buildP2PShareUrl(roomId, keyStr);
+      if (previousKey && p2pRoom?.shareUrl === shareUrl) return;
+      const current = () => revision === inviteRevision && get().p2pAesKey === previousKey;
+
+      let material: Awaited<ReturnType<typeof deriveAesKey>>;
+      try {
+        material = await deriveAesKey(keyStr);
+      } catch (err) {
+        if (!current() || previousKey) return;
+        scrubP2PRoomFromUrl("/direct");
+        set({
+          p2pRoom: {
+            roomId,
+            keyFingerprint: "--",
+            connectedPeers: 0,
+            remotePeerCount: 0,
+            status: "error",
+            shareUrl: "",
+            errorMessage: err instanceof InvalidRoomKey
+              ? err.message : "房间加密密钥无效，请核对完整邀请链接",
+          },
+        });
+        return;
       }
-
-      teardownP2PTransport();
-      activeP2PRoomToken = targetToken;
-
-      let task: Promise<void> | null = null;
-      task = (async () => {
-        try {
-          const { key, fingerprint } = await deriveAesKey(keyStr);
-          if (activeP2PRoomToken !== targetToken) return;
-          const shareUrl = buildP2PShareUrl(roomId, keyStr);
-          window.history.replaceState(
-            null,
-            "",
-            `/direct/${encodeURIComponent(roomId)}#k=${keyStr}`
-          );
-          set({
-            p2pAesKey: key,
-            p2pRoom: {
-              roomId,
-              keyFingerprint: fingerprint,
-              connectedPeers: 1,
-              remotePeerCount: 0,
-              status: get().isPreviewMode ? "waiting_peer" : "connecting",
-              shareUrl,
-            },
-            p2pMessages: [],
-          });
-          if (!get().isPreviewMode) {
-            wireP2PSession(roomId, key);
-          }
-        } catch (err) {
-          if (activeP2PRoomToken !== targetToken) return;
-          activeP2PRoomToken = "";
-          scrubP2PRoomFromUrl("/direct");
-          set({
-            p2pAesKey: null,
-            p2pRoom: {
-              roomId,
-              keyFingerprint: "--",
-              connectedPeers: 0,
-              remotePeerCount: 0,
-              status: "error",
-              shareUrl: "",
-              errorMessage:
-                err instanceof Error ? err.message : "房间加密密钥无效，请核对完整 #k= 邀请链接",
-            },
-          });
-        } finally {
-          if (activeP2PJoinPromise === task) {
-            activeP2PJoinPromise = null;
-          }
-        }
-      })();
-
-      activeP2PJoinPromise = task;
-      return task;
+      if (!current()) return;
+      const join = () => {
+        // Confirmation belongs to this exact navigation and room instance.
+        if (!current()) return;
+        resetPrivateRoom();
+        privateRoomAccount = get().currentUser?.id;
+        set({
+          p2pAesKey: material.key,
+          p2pRoom: {
+            roomId,
+            keyFingerprint: material.fingerprint,
+            connectedPeers: 1,
+            remotePeerCount: 0,
+            status: get().isPreviewMode ? "waiting_peer" : "connecting",
+            shareUrl,
+          },
+        });
+        if (!get().isPreviewMode) wireP2PSession(roomId, material.key);
+      };
+      if (previousKey) set({ pendingP2PInvite: join });
+      else join();
     },
 
     leaveP2PRoom: () => {
-      activeP2PRoomToken = "";
-      activeP2PJoinPromise = null;
-      queuedP2PFileBytes.clear();
-      for (const msg of get().p2pMessages) {
-        if (msg.attachment?.blobUrl) {
-          try {
-            URL.revokeObjectURL(msg.attachment.blobUrl);
-          } catch {
-            // Ignore revoke errors
-          }
-        }
-      }
-      teardownP2PTransport();
+      resetPrivateRoom();
       scrubP2PRoomFromUrl("/direct");
-      set({
-        p2pRoom: null,
-        p2pAesKey: null,
-        p2pMessages: [],
-        p2pDraft: "",
-      });
     },
 
     setP2PDraft: (p2pDraft) => set({ p2pDraft }),
@@ -4073,16 +3869,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const trimmed = text.trim();
       if (!key || !room || !trimmed) return;
 
-      // Validate local WebCrypto encryption immediately in RAM
-      await encryptP2PPayload(key, trimmed);
-
       const id = `p2p_${crypto.randomUUID()}`;
-      const senderName = get().currentUser?.displayName || "直连节点";
+      const transport = activeP2PTransport;
+      const senderName = "直连访客";
       const createdAt = new Date().toISOString();
       const canSendImmediately =
         room.status === "peer_connected" &&
         room.remotePeerCount > 0 &&
-        Boolean(activeP2PTransport?.isOpen());
+        Boolean(transport?.isOpen());
 
       const msg: P2PChatMessage = {
         id,
@@ -4096,20 +3890,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       };
       set((s) => ({
         p2pMessages: [...s.p2pMessages, msg],
-        p2pDraft: "",
+        p2pDraft: s.p2pDraft === text ? "" : s.p2pDraft,
       }));
 
-      if (!canSendImmediately || !activeP2PTransport) {
+      if (!canSendImmediately || !transport || get().p2pAesKey !== key) {
         return;
       }
 
-      const ok = await activeP2PTransport.sendChat({
+      const ok = await transport.sendChat({
         id,
         author: senderName,
         body: trimmed,
         at: createdAt,
         replyToId,
-      });
+      }).catch(() => false);
+      if (get().p2pAesKey !== key) return;
       set((s) => ({
         p2pMessages: s.p2pMessages.map((m) =>
           m.id === id
@@ -4128,24 +3923,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     sendP2PFile: async (file, caption) => {
       const key = get().p2pAesKey;
-      const room = get().p2pRoom;
-      if (!key || !room) return;
+      if (!key || !get().p2pRoom) return;
       if (file.size > P2P_MAX_FILE_BYTES) {
         throw new Error("直连内存模式单文件上限为 8 MB，大文件请使用共享空间传输");
       }
 
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const room = get().p2pRoom;
+      if (!room || get().p2pAesKey !== key) return;
       const mimeType = file.type || "application/octet-stream";
       const blobUrl = createSafeP2PBlobUrl(bytes, mimeType);
       const id = `p2pf_${crypto.randomUUID()}`;
-      const senderName = get().currentUser?.displayName || "直连节点";
+      const transport = activeP2PTransport;
+      const senderName = "直连访客";
       const createdAt = new Date().toISOString();
       const trimmedCaption = (caption || "").trim();
 
       const canSendImmediately =
         room.status === "peer_connected" &&
         room.remotePeerCount > 0 &&
-        Boolean(activeP2PTransport?.isOpen());
+        Boolean(transport?.isOpen());
 
       const msg: P2PChatMessage = {
         id,
@@ -4163,26 +3960,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         },
       };
 
-      if (!canSendImmediately || !activeP2PTransport) {
+      if (!canSendImmediately || !transport) {
         queuedP2PFileBytes.set(id, {
           fileName: file.name,
           mimeType,
           bytes,
           caption: trimmedCaption || undefined,
         });
-        set((s) => ({
-          p2pMessages: [...s.p2pMessages, msg],
-          p2pDraft: "",
-        }));
+        set((s) => ({ p2pMessages: [...s.p2pMessages, msg] }));
         return;
       }
 
-      set((s) => ({
-        p2pMessages: [...s.p2pMessages, msg],
-        p2pDraft: "",
-      }));
-
-      const ok = await activeP2PTransport.sendFile({
+      set((s) => ({ p2pMessages: [...s.p2pMessages, msg] }));
+      if (get().p2pAesKey !== key) return;
+      const ok = await transport.sendFile({
         id,
         author: senderName,
         fileName: file.name,
@@ -4190,7 +3981,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         bytes,
         caption: trimmedCaption || undefined,
         at: createdAt,
-      });
+      }).catch(() => false);
+      if (get().p2pAesKey !== key) return;
 
       set((s) => ({
         p2pMessages: s.p2pMessages.map((m) =>
@@ -4230,6 +4022,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     updateMyProfile: async (patch) => {
+      const { sessionEpoch } = get();
       const me = get().currentUser;
       if (!me) return;
       if (get().isPreviewMode) {
@@ -4253,6 +4046,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
 
       const res = await apiV1.updateMyProfile(patch);
+      if (get().sessionEpoch !== sessionEpoch) return;
       const u = (res.user || {}) as Record<string, unknown>;
       set((s) => {
         const cur = s.currentUser;
@@ -4284,10 +4078,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           members: nextMembers,
         };
       });
-      saveBootstrapShellCache(get());
     },
 
     uploadMyAvatar: async (file) => {
+      const { sessionEpoch } = get();
       const me = get().currentUser;
       if (!me) return;
       if (get().isPreviewMode) {
@@ -4305,6 +4099,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
 
       const res = await apiV1.uploadMyAvatar(file);
+      if (get().sessionEpoch !== sessionEpoch) return;
       const u = (res.user || {}) as Record<string, unknown>;
       const rawAvatar =
         typeof res.avatarUrl === "string" && res.avatarUrl.trim()
@@ -4328,10 +4123,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           },
         };
       });
-      saveBootstrapShellCache(get());
     },
 
     deleteMyAvatar: async () => {
+      const { sessionEpoch } = get();
       const me = get().currentUser;
       if (!me) return;
       if (get().isPreviewMode) {
@@ -4351,6 +4146,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
 
       const res = await apiV1.deleteMyAvatar();
+      if (get().sessionEpoch !== sessionEpoch) return;
       const u = (res.user || {}) as Record<string, unknown>;
       const restoredUrl =
         typeof res.avatarUrl === "string" && res.avatarUrl.trim()
@@ -4371,16 +4167,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           },
         };
       });
-      saveBootstrapShellCache(get());
     },
 
     setMemberRemark: async (userId, remark) => {
+      const { sessionEpoch } = get();
       const targetId = userId.trim();
       if (!targetId) return;
       const cleanedRemark = remark.trim();
       let serverMember: Record<string, unknown> | undefined;
       if (!get().isPreviewMode) {
         const res = await apiV1.setMemberRemark(targetId, cleanedRemark);
+        if (get().sessionEpoch !== sessionEpoch) return;
         if (res.member && typeof res.member === "object") {
           serverMember = res.member;
         }
@@ -4448,45 +4245,41 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           messagesByConv: nextMessagesByConv,
         };
       });
-      saveBootstrapShellCache(get());
     },
 
     setConversationNotificationLevel: async (conversationId, level) => {
-      const prevConv = get().conversations[conversationId];
+      const { sessionEpoch, conversations, isPreviewMode } = get();
+      const prevConv = conversations[conversationId];
       if (!prevConv) return;
-      const prevLevel = prevConv.notificationLevel;
-      set((s) => ({
-        conversations: s.conversations[conversationId]
-          ? {
-              ...s.conversations,
-              [conversationId]: {
-                ...s.conversations[conversationId],
-                notificationLevel: level,
-              },
-            }
-          : s.conversations,
-      }));
-      saveBootstrapShellCache(get());
-
-      if (get().isPreviewMode) return;
-      try {
-        await apiV1.updateConversationNotification(conversationId, level);
-      } catch (err) {
-        set((s) => ({
-          conversations: s.conversations[conversationId]
-            ? {
-                ...s.conversations,
-                [conversationId]: {
-                  ...s.conversations[conversationId],
-                  notificationLevel: prevLevel,
-                },
-              }
-            : s.conversations,
-        }));
-        useEmoteStore
-          .getState()
-          .showToast(err instanceof Error ? err.message : "更新提醒偏好失败");
+      if (isPreviewMode) return showNotificationLevel(conversationId, level);
+      const active = notificationWrites.get(conversationId);
+      if (active) {
+        active.desired = level;
+        showNotificationLevel(conversationId, level);
+        return active.done;
       }
+      // Serialize per conversation so rapid changes also commit in the intended order.
+      const pending = { confirmed: prevConv.notificationLevel, desired: level, submitted: level, done: Promise.resolve() };
+      notificationWrites.set(conversationId, pending);
+      const current = () => get().sessionEpoch === sessionEpoch && notificationWrites.get(conversationId) === pending;
+      showNotificationLevel(conversationId, level);
+      pending.done = (async () => {
+        while (current()) {
+          pending.submitted = pending.desired;
+          try {
+            await apiV1.updateConversationNotification(conversationId, pending.submitted);
+            pending.confirmed = pending.submitted;
+          } catch {
+            if (!current() || pending.submitted !== pending.desired) continue;
+            notificationWrites.delete(conversationId);
+            showNotificationLevel(conversationId, pending.confirmed);
+            useEmoteStore.getState().showToast("提醒设置保存失败，请重试");
+            return;
+          }
+          if (current() && pending.submitted === pending.desired) notificationWrites.delete(conversationId);
+        }
+      })();
+      return pending.done;
     },
 
     dismissSystemAnnouncement: async () => {

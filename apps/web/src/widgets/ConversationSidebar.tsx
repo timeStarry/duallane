@@ -1,13 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PrivateRoomAction } from "./PrivateRoomAction";
+import {
+  conversationFilters, conversationKinds, conversationRows, latestAttachmentCount, type ConversationFilter, type ConversationKindFilter,
+} from "@/entities/workspace/conversation-list";
+import React, { useMemo, useRef, useState } from "react";
 import {
   AtSign,
   Bell,
   BellOff,
-  Bookmark,
+  Search,
+  X,
   Check,
   LogOut,
   Pin,
   PinOff,
+  Paperclip,
   Plus,
   Settings2,
   ShieldCheck,
@@ -33,12 +39,13 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  IconButton,
   Input,
   SegmentedControl,
+  Select,
 } from "@/shared/ui";
 import { cn } from "@/shared/lib/cn";
 
-type FilterTab = "all" | "unread" | "mentions";
 const GROUP_EMOJI_PRESETS = ["🚀", "💡", "🎨", "🛠️", "📌", "⚡", "🌿", "🎯"];
 
 export const SIDEBAR_WIDTH_STORAGE_KEY = "dl_sidebar_width_v1";
@@ -81,7 +88,7 @@ function formatShortTime(iso?: string): string {
     const startOfMsgDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
     const diffDays = Math.round((startOfToday - startOfMsgDay) / 86_400_000);
     if (diffDays === 0) {
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
     }
     if (diffDays === 1) {
       return "昨天";
@@ -93,6 +100,21 @@ function formatShortTime(iso?: string): string {
   } catch {
     return "";
   }
+}
+
+function AttachmentPreview({ conv, text }: { conv: V1Conversation; text: string }) {
+  const count = useWorkspaceStore((state) => latestAttachmentCount(conv, state.messagesByConv[conv.id]?.at(-1)));
+  const suffix = "[文件]".repeat(count);
+  if (!count || !text.endsWith(suffix)) return text;
+  const caption = text.slice(0, -suffix.length).trimEnd();
+  return (
+    <span className="flex min-w-0 items-center gap-1">
+      {caption && <span className="min-w-0 truncate">{caption}</span>}
+      <span className="inline-flex shrink-0 items-center gap-0.5">
+        <Paperclip aria-hidden="true" className="size-3" />{count} 个附件
+      </span>
+    </span>
+  );
 }
 
 export function buildSidebarMessagePreview(
@@ -132,28 +154,103 @@ export function buildSidebarMessagePreview(
   return formatted;
 }
 
-export function ConversationSidebar() {
-  const { activeLane, mobileView, setMobileView, openDetailsInspector } = useLaneStore();
-  const {
-    conversations,
-    conversationOrder,
-    pinnedConversationIds,
-    activeConversationId,
-    selectConversation,
-    togglePinConversation,
-    setConversationNotificationLevel,
-    createGroup,
-    leaveGroup,
-    drafts,
-    members,
-    currentUser,
-    p2pRoom,
-    createP2PRoom,
-    leaveP2PRoom,
-    p2pDraft,
-  } = useWorkspaceStore();
+function SidebarResizeHandle({ width, onChange }: { width: number; onChange: (width: number) => void }) {
+  const drag = useRef<{ id: number; start: number; width: number } | null>(null);
+  const change = (value: number) => {
+    const next = clampSidebarWidth(value);
+    onChange(next);
+    saveStoredSidebarWidth(next);
+  };
+  const cancel = (handle: HTMLDivElement) => {
+    const active = drag.current;
+    if (!active) return;
+    drag.current = null;
+    handle.parentElement?.style.setProperty("--dl-sidebar-w", active.width + "px");
+    handle.setAttribute("aria-valuenow", String(active.width));
+    if (handle.hasPointerCapture(active.id)) handle.releasePointerCapture(active.id);
+  };
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label="调整会话列表宽度"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={MAX_SIDEBAR_WIDTH}
+      aria-valuenow={width}
+      title="拖动或用左右键调整宽度，双击恢复默认"
+      data-testid="sidebar-resize-handle"
+      onPointerDown={(event) => {
+        if (event.button !== 0 || drag.current) return;
+        event.preventDefault();
+        event.currentTarget.focus({ preventScroll: true });
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { id: event.pointerId, start: event.clientX, width };
+      }}
+      onPointerMove={(event) => {
+        const active = drag.current;
+        if (active?.id !== event.pointerId) return;
+        // Preview only the pane width. Commit once, without re-rendering every row on each move.
+        const next = clampSidebarWidth(active.width + event.clientX - active.start);
+        event.currentTarget.parentElement?.style.setProperty("--dl-sidebar-w", next + "px");
+        event.currentTarget.setAttribute("aria-valuenow", String(next));
+      }}
+      onPointerUp={(event) => {
+        const active = drag.current;
+        if (active?.id !== event.pointerId) return;
+        drag.current = null;
+        const next = clampSidebarWidth(active.width + event.clientX - active.start);
+        event.currentTarget.parentElement?.style.setProperty("--dl-sidebar-w", next + "px");
+        event.currentTarget.setAttribute("aria-valuenow", String(next));
+        if (next !== width) change(next);
+      }}
+      onLostPointerCapture={(event) => {
+        if (drag.current?.id === event.pointerId) cancel(event.currentTarget);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") return cancel(event.currentTarget);
+        if (drag.current) return;
+        const step = event.shiftKey ? 32 : 8;
+        switch (event.key) {
+          case "ArrowLeft": change(width - step); break;
+          case "ArrowRight": change(width + step); break;
+          case "Home": change(MIN_SIDEBAR_WIDTH); break;
+          case "End": change(MAX_SIDEBAR_WIDTH); break;
+          case "Enter": change(DEFAULT_SIDEBAR_WIDTH); break;
+          default: return;
+        }
+        event.preventDefault();
+      }}
+      onDoubleClick={() => change(DEFAULT_SIDEBAR_WIDTH)}
+      className="max-compact:hidden absolute inset-y-0 right-0 z-20 w-1.5 cursor-col-resize touch-none select-none transition-colors hover:bg-dl-lane-shared/35 focus-visible:bg-dl-lane-shared/55 active:bg-dl-lane-shared/55"
+    />
+  );
+}
 
-  const [filter, setFilter] = useState<FilterTab>("all");
+export function ConversationSidebar() {
+  const activeLane = useLaneStore((state) => state.activeLane);
+  const mobileView = useLaneStore((state) => state.mobileView);
+  const setMobileView = useLaneStore((state) => state.setMobileView);
+  const openDetailsInspector = useLaneStore((state) => state.openDetailsInspector);
+  const conversations = useWorkspaceStore((state) => state.conversations);
+  const conversationOrder = useWorkspaceStore((state) => state.conversationOrder);
+  const pinnedConversationIds = useWorkspaceStore((state) => state.pinnedConversationIds);
+  const activeConversationId = useWorkspaceStore((state) => state.activeConversationId);
+  const selectConversation = useWorkspaceStore((state) => state.selectConversation);
+  const togglePinConversation = useWorkspaceStore((state) => state.togglePinConversation);
+  const setConversationNotificationLevel = useWorkspaceStore((state) => state.setConversationNotificationLevel);
+  const createGroup = useWorkspaceStore((state) => state.createGroup);
+  const leaveGroup = useWorkspaceStore((state) => state.leaveGroup);
+  const drafts = useWorkspaceStore((state) => state.drafts);
+  const members = useWorkspaceStore((state) => state.members);
+  const currentUser = useWorkspaceStore((state) => state.currentUser);
+  const p2pRoom = useWorkspaceStore((state) => state.p2pRoom);
+  const p2pDraft = useWorkspaceStore((state) => state.p2pDraft);
+  const typingByConv = useWorkspaceStore((state) => state.typingByConv);
+
+  const [filter, setFilter] = useState<ConversationFilter>("all");
+  const [kind, setKind] = useState<ConversationKindFilter>("all");
+  const unfiltered = filter === "all" && kind === "all";
   const [confirmLeaveTarget, setConfirmLeaveTarget] = useState<{ id: string; title: string } | null>(null);
   const [leavingGroup, setLeavingGroup] = useState(false);
   const [query, setQuery] = useState("");
@@ -165,83 +262,12 @@ export function ConversationSidebar() {
   const [createError, setCreateError] = useState("");
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadStoredSidebarWidth());
-  const dragStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const sidebarStyle = { "--dl-sidebar-w": sidebarWidth + "px" } as React.CSSProperties;
+  const resizeHandle = <SidebarResizeHandle width={sidebarWidth} onChange={setSidebarWidth} />;
 
-  const handleResizePointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      dragStateRef.current = { startX: e.clientX, startWidth: sidebarWidth };
-
-      const onMove = (moveEv: PointerEvent) => {
-        if (!dragStateRef.current) return;
-        const next = clampSidebarWidth(
-          dragStateRef.current.startWidth + (moveEv.clientX - dragStateRef.current.startX)
-        );
-        setSidebarWidth(next);
-        saveStoredSidebarWidth(next);
-      };
-      const onUp = () => {
-        dragStateRef.current = null;
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    [sidebarWidth]
-  );
-
-  useEffect(() => {
-    return () => {
-      dragStateRef.current = null;
-    };
-  }, []);
-
-  const sidebarStyle = useMemo(
-    () => ({ "--dl-sidebar-w": `${sidebarWidth}px` }) as React.CSSProperties,
-    [sidebarWidth]
-  );
-
-  const resizeHandle = (
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="拖拽调整会话列表宽度"
-      data-testid="sidebar-resize-handle"
-      onPointerDown={handleResizePointerDown}
-      onDoubleClick={() => {
-        setSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
-        saveStoredSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
-      }}
-      className="max-compact:hidden absolute top-0 right-0 z-20 h-full w-1 cursor-col-resize select-none transition-colors hover:bg-dl-lane-shared/35 active:bg-dl-lane-shared/55"
-    />
-  );
-
-  const visibleConversations = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return conversationOrder
-      .map((id) => conversations[id])
-      .filter(Boolean)
-      .filter((conv) => {
-        if (filter === "unread" && conv.unreadCount === 0) return false;
-        if (filter === "mentions" && conv.mentionCount === 0) return false;
-        if (q && !conv.title.toLowerCase().includes(q)) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (a.kind === "saved" && b.kind !== "saved") return -1;
-        if (b.kind === "saved" && a.kind !== "saved") return 1;
-        const aPinIdx = pinnedConversationIds.indexOf(a.id);
-        const bPinIdx = pinnedConversationIds.indexOf(b.id);
-        const aPinned = aPinIdx !== -1;
-        const bPinned = bPinIdx !== -1;
-        if (aPinned && !bPinned) return -1;
-        if (!aPinned && bPinned) return 1;
-        if (aPinned && bPinned) return aPinIdx - bPinIdx;
-        return 0;
-      });
-  }, [conversationOrder, conversations, filter, pinnedConversationIds, query]);
+  const visibleConversations = useMemo(() => conversationRows({
+    conversations, conversationOrder, pinnedConversationIds, members, currentUserId: currentUser?.id, filter, kind, query,
+  }), [conversations, conversationOrder, pinnedConversationIds, members, currentUser?.id, filter, kind, query]);
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,18 +306,16 @@ export function ConversationSidebar() {
         {resizeHandle}
         <div className="flex items-center justify-between gap-2 border-b border-dl-border-hairline px-4 max-narrow:px-3 py-3.5">
           <h2 className="truncate text-sm font-semibold text-dl-text-primary">私密直连</h2>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="shrink-0 border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25"
-            onClick={() => {
-              setMobileView("chat");
-              void createP2PRoom();
-            }}
-          >
-            <Plus className="size-3.5" strokeWidth={2} />
-            新建房间
-          </Button>
+          <PrivateRoomAction action="replace">
+            <Button
+              size="sm"
+              variant="secondary"
+              className="shrink-0 border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25 max-compact:min-h-11"
+            >
+              <Plus className="size-3.5" strokeWidth={2} />
+              新建房间
+            </Button>
+          </PrivateRoomAction>
         </div>
 
         <div className="dl-scroll flex-1 overflow-y-auto p-3 space-y-2.5">
@@ -352,18 +376,16 @@ export function ConversationSidebar() {
               </Button>
 
               <div className="flex items-center justify-end border-t border-dl-border-hairline pt-2">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 gap-1.5 px-2.5 text-xs text-dl-danger hover:bg-dl-danger/10"
-                  onClick={() => {
-                    leaveP2PRoom();
-                    setMobileView("list");
-                  }}
-                >
-                  <LogOut className="size-3.5" strokeWidth={1.9} />
-                  退出并销毁房间
-                </Button>
+                <PrivateRoomAction action="leave">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="gap-1.5 px-2.5 text-xs text-dl-danger hover:bg-dl-danger/10 max-compact:min-h-11"
+                  >
+                    <LogOut className="size-3.5" strokeWidth={1.9} />
+                    退出直连房间
+                  </Button>
+                </PrivateRoomAction>
               </div>
             </div>
           ) : (
@@ -376,7 +398,7 @@ export function ConversationSidebar() {
     );
   }
 
-  const selectableMembers = Object.values(members).filter(
+  const selectableMembers = !createOpen ? [] : Object.values(members).filter(
     (m) => m.id !== currentUser?.id && m.role !== "bot"
   );
 
@@ -391,15 +413,15 @@ export function ConversationSidebar() {
       )}
     >
       {resizeHandle}
-      <div className="space-y-2.5 border-b border-dl-border-hairline p-3">
+      <div className="space-y-2 border-b border-dl-border-hairline p-3">
         <div className="flex items-center justify-between px-0.5">
           <div>
-            <h2 className="text-sm font-semibold tracking-tight text-dl-text-primary">共享空间</h2>
+            <h2 className="text-[16px] font-semibold tracking-tight text-dl-text-primary">共享空间</h2>
           </div>
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 gap-1 px-2 text-xs text-dl-text-secondary hover:text-dl-text-primary"
+            className="h-8 gap-1 px-2 text-xs max-compact:min-h-11 text-dl-text-secondary hover:text-dl-text-primary"
             onClick={() => setCreateOpen(true)}
           >
             <Plus className="size-3.5" strokeWidth={2} />
@@ -407,89 +429,97 @@ export function ConversationSidebar() {
           </Button>
         </div>
 
-        <Input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="筛选对话…"
-          aria-label="筛选对话"
-        />
-
-        <SegmentedControl
-          label="筛选对话"
-          value={filter}
-          onValueChange={(v) => setFilter(v as FilterTab)}
-          options={[
-            { value: "all", label: "全部" },
-            { value: "unread", label: "未读" },
-            { value: "mentions", label: "@我" },
-          ]}
-        />
+        <div className="relative">
+          <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 z-10 size-4 -translate-y-1/2 text-dl-text-tertiary" />
+          <Input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="筛选对话…"
+            aria-label="筛选对话"
+            className="pl-9 pr-10 max-compact:min-h-11 [&::-webkit-search-cancel-button]:hidden"
+          />
+          {query && (
+            <IconButton
+              type="button"
+              label="清空筛选"
+              className="absolute inset-y-0 right-0 flex h-full w-10 items-center justify-center rounded-control text-muted hover:text-text max-compact:w-11"
+              onClick={(event) => {
+                setQuery("");
+                event.currentTarget.parentElement?.querySelector("input")?.focus();
+              }}
+            >
+              <X className="size-4" />
+            </IconButton>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <SegmentedControl<ConversationFilter>
+            label="筛选对话"
+            value={filter}
+            onValueChange={setFilter}
+            options={conversationFilters}
+            className="grid min-w-0 flex-1 grid-cols-3 gap-0.5 p-0.5 [&>button]:px-0 [&>button]:text-xs max-compact:[&>button]:text-[13px]"
+          />
+          <Select label="会话类型" value={kind} options={conversationKinds} onValueChange={(next) => setKind(next as ConversationKindFilter)}
+            className="h-[38px] w-[86px] shrink-0 gap-0.5 rounded-control px-2 text-xs max-compact:h-[50px] max-compact:w-[96px] max-compact:text-[13px]" />
+        </div>
       </div>
 
       <div className="dl-scroll flex-1 overflow-y-auto p-2 space-y-1">
         {visibleConversations.length === 0 ? (
-          <div className="px-3 py-10 text-center text-xs text-dl-text-tertiary">
-            没有匹配的对话
+          <div className="flex flex-col items-center gap-2 px-3 py-10 text-center text-[13px] text-dl-text-secondary">
+            <p role="status">{unfiltered && !query ? "暂无会话" : "没有匹配的对话"}</p>
+            {!unfiltered || query ? (
+              <Button variant="ghost" className="text-dl-lane-shared max-compact:min-h-11" onClick={() => {
+                setFilter("all");
+                setKind("all");
+                setQuery("");
+              }}>
+                查看全部会话
+              </Button>
+            ) : (
+              <Button variant="ghost" className="text-dl-lane-shared max-compact:min-h-11" onClick={() => setCreateOpen(true)}>
+                发起新群聊
+              </Button>
+            )}
           </div>
         ) : (
-          visibleConversations.map((conv) => {
+          visibleConversations.map(({ conv, directPeer, displayTitle, isBotDirect, isPinned }) => {
             const active = conv.id === activeConversationId;
-            const isPinned = pinnedConversationIds.includes(conv.id);
             const notifLevel: ConversationNotificationLevel = conv.notificationLevel || "all";
             const isMuted = notifLevel === "muted";
             const draft = drafts[conv.id];
+            const typing = typingByConv[conv.id]?.[0];
             const timeLabel = formatShortTime(conv.lastMessageAt);
             const previewText = buildSidebarMessagePreview(conv, currentUser?.id, members);
-            const directPeer =
-              conv.kind === "direct"
-                ? conv.memberIds
-                    .map((uid) => members[uid])
-                    .find((m) => m && m.id !== currentUser?.id) ||
-                  conv.memberIds.map((uid) => members[uid]).find(Boolean)
-                : undefined;
-            const isBotDirect =
-              conv.kind === "direct" &&
-              Boolean(
-                directPeer?.role === "bot" ||
-                  conv.memberIds.some(
-                    (uid) =>
-                      uid !== currentUser?.id &&
-                      (uid.startsWith("usr_bot_") || uid.startsWith("usr_system_"))
-                  )
-              );
             const rowButton = (
               <Button
                 key={conv.id}
+                aria-current={active ? "true" : undefined}
                 variant="ghost"
                 onClick={() => {
                   selectConversation(conv.id);
                   setMobileView("chat");
                 }}
                 className={cn(
-                  "w-full h-auto justify-start gap-2.5 rounded-2xl px-2.5 py-2.5 text-left transition-all",
-                  active
-                    ? "bg-dl-lane-shared/14 border border-dl-lane-shared/30 shadow-2xs"
-                    : "hover:bg-dl-surface-subtle/75 border border-transparent"
+                  "dl-conversation-row relative w-full h-auto justify-start gap-2.5 rounded-control border-transparent px-2.5 py-2.5 text-left transition-colors max-compact:min-h-[72px]",
+                  !active && "hover:bg-surface"
                 )}
               >
-                {conv.kind === "saved" ? (
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-dl-lane-shared/16 text-dl-lane-shared">
-                    <Bookmark className="size-4" strokeWidth={1.9} />
-                  </div>
-                ) : (
-                  <Avatar
-                    name={conv.title}
-                    src={conv.avatarUrl || directPeer?.avatarUrl}
-                    emoji={conv.avatarEmoji}
-                    kind={conv.kind === "group" ? "group" : isBotDirect ? "bot" : "human"}
-                    color={isBotDirect ? directPeer?.avatarColor : undefined}
-                    size="md"
-                  />
-                )}
+                <Avatar
+                  name={displayTitle}
+                  src={conv.avatarUrl || directPeer?.avatarUrl}
+                  emoji={conv.avatarEmoji}
+                  kind={conv.kind === "saved" ? "saved" : conv.kind === "group" ? "group" : isBotDirect ? "bot" : "human"}
+                  color={isBotDirect ? directPeer?.avatarColor : undefined}
+                  size="md"
+                />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="flex min-w-0 items-center gap-1 text-[13px] font-semibold text-dl-text-primary">
-                      <span className="truncate">{conv.title}</span>
+                    <span className="flex min-w-0 items-center gap-1 text-[14px] font-semibold text-dl-text-primary">
+                      <span className="truncate">{displayTitle}</span>
+                      {notifLevel === "mentions" && <AtSign aria-label="仅 @我 提醒" className="size-3 shrink-0 text-muted" />}
                       {isMuted && (
                         <BellOff
                           aria-label="已开启免打扰"
@@ -507,18 +537,22 @@ export function ConversationSidebar() {
                       )}
                     </span>
                     {timeLabel && (
-                      <span className="shrink-0 text-[10px] tabular-nums text-dl-text-tertiary">
+                      <span className="dl-row-secondary shrink-0 text-[11px] tabular-nums text-dl-text-secondary">
                         {timeLabel}
                       </span>
                     )}
                   </div>
                   <div className="mt-0.5 flex items-center justify-between gap-1.5">
-                    <div className="truncate text-xs text-dl-text-secondary">
-                      {draft?.text ? (
+                    <div className="dl-row-secondary truncate text-xs text-dl-text-secondary">
+                      {typing ? (
+                        <span className="text-dl-lane-shared">{typing.displayName} {typing.state === "thinking" ? "正在思考…" : "正在输入…"}</span>
+                      ) : draft?.text ? (
                         <>
                           <span className="font-semibold text-dl-warning">[草稿] </span>
                           <span>{draft.text}</span>
                         </>
+                      ) : previewText.endsWith("[文件][文件]") ? (
+                        <AttachmentPreview conv={conv} text={previewText} />
                       ) : (
                         previewText
                       )}
@@ -528,6 +562,7 @@ export function ConversationSidebar() {
                         <span
                           className="inline-flex h-[18px] items-center gap-0.5 rounded-full bg-dl-warning/18 px-1.5 text-[10px] font-semibold text-dl-warning"
                           title="有人 @提及你"
+                          aria-label="有人 @我"
                         >
                           <AtSign className="size-2.5" strokeWidth={2.2} />
                         </span>
@@ -535,6 +570,7 @@ export function ConversationSidebar() {
                       {conv.unreadCount > 0 && (
                         <span
                           data-testid="unread-badge"
+                          aria-label={conv.unreadCount + " 条未读"}
                           data-muted={isMuted ? "true" : undefined}
                           className={cn(
                             "inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums",
@@ -543,7 +579,7 @@ export function ConversationSidebar() {
                               : "bg-dl-lane-shared text-dl-on-shared"
                           )}
                         >
-                          {conv.unreadCount}
+                          {conv.unreadCount > 99 ? "99+" : conv.unreadCount}
                         </span>
                       )}
                     </div>

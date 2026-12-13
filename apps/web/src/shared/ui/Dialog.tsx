@@ -53,7 +53,7 @@ export function DialogContent({
                 label="关闭弹窗"
                 size="sm"
                 variant="ghost"
-                className="absolute right-3.5 top-3.5 max-narrow:right-2.5 max-narrow:top-2.5 z-10 rounded-full"
+                className="absolute right-3.5 top-3.5 max-compact:right-1.5 max-compact:top-1.5 max-compact:size-11 z-10 rounded-full"
               >
                 <X className="size-4" />
               </IconButton>
@@ -67,7 +67,7 @@ export function DialogContent({
 
 export function DialogHeader({ className, children }: { className?: string; children: ReactNode }) {
   return (
-    <div className={cn("flex flex-col gap-1 border-b border-line px-6 max-narrow:px-4 py-4 pr-14 max-narrow:pr-11", className)}>
+    <div className={cn("flex flex-col gap-1 border-b border-line px-6 max-narrow:px-4 py-4 pr-14 max-narrow:pr-14", className)}>
       {children}
     </div>
   );

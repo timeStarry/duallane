@@ -19,7 +19,16 @@ const PASTED_IMAGE_EXTENSION_BY_MIME_TYPE: Record<string, string> = {
 const GENERIC_PASTED_IMAGE_NAME = /^image(?:\s*\(\d+\)|[-_ ]?\d+)?\.(?:png|jpe?g|gif|webp|avif|bmp)$/i;
 
 export function isPreviewableImageMimeType(mimeType: string) {
-  return PREVIEWABLE_IMAGE_MIME_TYPES.has(mimeType.toLowerCase());
+  return PREVIEWABLE_IMAGE_MIME_TYPES.has(mimeType.trim().toLowerCase());
+}
+
+export function isStickerImageMimeType(mimeType: string) {
+  return isPreviewableImageMimeType(mimeType) && mimeType.trim().toLowerCase() !== "image/avif";
+}
+
+export function canPreviewWorkspaceImage(mimeType: string, url: string) {
+  // Never let rendering a thumbnail trigger the original-file download route.
+  return isPreviewableImageMimeType(mimeType) && !!url.trim() && !/\/download\/?(?:$|[?#])/i.test(url.trim());
 }
 
 export function renamePastedImageFiles(files: File[], pastedAt = new Date()): File[] {

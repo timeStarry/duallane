@@ -3,7 +3,7 @@ import {
   Bot,
   Building2,
   LogOut,
-  QrCode,
+  MonitorSmartphone,
   Search,
   Settings,
   SlidersHorizontal,
@@ -11,7 +11,6 @@ import {
   User,
   Users,
 } from "lucide-react";
-import { motion } from "motion/react";
 import { useLaneStore } from "@/entities/lane/store";
 import {
   computeGlobalAlertUnreadCount,
@@ -26,8 +25,10 @@ import {
   PopoverTrigger,
   Tooltip,
 } from "@/shared/ui";
+import { useCompactViewport } from "@/shared/lib/use-compact-viewport";
 import { cn } from "@/shared/lib/cn";
 import { DualLaneDeckSwitch } from "@/widgets/DualLaneDeckSwitch";
+import { PrivateRoomAction } from "@/widgets/PrivateRoomAction";
 
 export function PrimaryRail() {
   const { activeLane, mobileView, setActiveLane, setSearchOpen, setContactsOpen, openSettings, openAdminConsole } =
@@ -41,7 +42,6 @@ export function PrimaryRail() {
     quotaLimitBytes,
     conversations,
     p2pRoom,
-    logout,
   } = useWorkspaceStore();
 
   const isAuthenticated =
@@ -49,6 +49,7 @@ export function PrimaryRail() {
   const isSpaceManager =
     isAuthenticated &&
     (isPreviewMode || currentUser?.role === "owner" || currentUser?.role === "admin");
+  const tooltipSide = useCompactViewport() ? "top" : "right";
   const [userMenuOpen, setUserMenuOpen] = React.useState(false);
 
   const workspaceUnreadCount = React.useMemo(
@@ -73,9 +74,8 @@ export function PrimaryRail() {
       {/* Top: Interactive Brand Emblem · Card-Shuffling Dual-Lane Switcher */}
       <div className="flex w-full flex-col items-center gap-2.5 px-1.5 max-compact:w-auto max-compact:flex-1 max-compact:flex-row max-compact:justify-start max-compact:gap-2 max-compact:px-0">
         <div className="relative flex w-full justify-center max-compact:w-auto">
-          <motion.span
-            layoutId="rail-active-lane"
-            transition={{ type: "spring", stiffness: 440, damping: 32 }}
+          <span
+            aria-hidden="true"
             className={cn(
               "absolute -left-1.5 top-2 bottom-5 w-1 rounded-r-full transition-colors max-compact:hidden",
               activeLane === "workspace" ? "bg-dl-lane-shared" : "bg-dl-lane-direct"
@@ -91,23 +91,23 @@ export function PrimaryRail() {
 
         <div className="my-0.5 h-px w-8 bg-dl-border-hairline max-compact:hidden" />
 
-        <Tooltip content="全局搜索 (⌘K)" side="right">
+        <Tooltip content={activeLane === "p2p" ? "查找直连消息 (Ctrl / ⌘ K)" : "全局搜索 (Ctrl / ⌘ K)"} side={tooltipSide}>
           <IconButton
             variant="ghost"
             onClick={() => setSearchOpen(true)}
-            className="h-9 w-9 rounded-xl"
-            label="全局搜索"
+            className="h-9 w-9 max-compact:size-11 rounded-xl"
+            label={activeLane === "p2p" ? "查找直连消息" : "全局搜索"}
           >
             <Search className="size-[18px]" strokeWidth={1.75} />
           </IconButton>
         </Tooltip>
 
         {isAuthenticated && (
-          <Tooltip content="通讯录 · 成员与个人备注" side="right">
+          <Tooltip content="通讯录 · 成员与个人备注" side={tooltipSide}>
             <IconButton
               variant="ghost"
               onClick={() => setContactsOpen(true)}
-              className="h-9 w-9 rounded-xl"
+              className="h-9 w-9 max-compact:size-11 rounded-xl"
               label="通讯录"
             >
               <Users className="size-[18px]" strokeWidth={1.75} />
@@ -116,7 +116,7 @@ export function PrimaryRail() {
         )}
 
         {isAuthenticated && (
-          <Tooltip content="机器人与集成" side="right">
+          <Tooltip content="机器人与集成" side={tooltipSide}>
             <IconButton
               variant="ghost"
               onClick={() => openSettings("bots")}
@@ -129,7 +129,7 @@ export function PrimaryRail() {
         )}
 
         {isSpaceManager && (
-          <Tooltip content="空间治理台" side="right">
+          <Tooltip content="空间治理台" side={tooltipSide}>
             <IconButton
               variant="ghost"
               onClick={() => openAdminConsole("overview")}
@@ -153,7 +153,7 @@ export function PrimaryRail() {
                 ? "加载中…"
                 : "未连接"
             }
-            side="right"
+            side={tooltipSide}
           >
             <div className="flex items-center gap-1 rounded-full border border-dl-border-hairline bg-dl-surface-subtle/80 px-2 py-0.5 max-compact:hidden">
               <span
@@ -173,11 +173,11 @@ export function PrimaryRail() {
           </Tooltip>
         )}
 
-        <Tooltip content="设置中心" side="right">
+        <Tooltip content="设置中心" side={tooltipSide}>
           <IconButton
             variant="ghost"
             onClick={() => openSettings("appearance")}
-            className="h-9 w-9 rounded-xl"
+            className="h-9 w-9 max-compact:size-11 rounded-xl"
             label="设置中心"
           >
             <Settings className="size-[18px]" strokeWidth={1.75} />
@@ -188,7 +188,7 @@ export function PrimaryRail() {
           <PopoverTrigger asChild>
             <IconButton
               variant="ghost"
-              className="h-10 w-10 max-compact:h-9 max-compact:w-9 rounded-full p-0"
+              className="h-10 w-10 max-compact:size-11 rounded-full p-0"
               label="个人菜单"
             >
               <Avatar
@@ -245,40 +245,34 @@ export function PrimaryRail() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="w-full justify-start gap-2"
+                    className="w-full justify-start gap-2 max-compact:min-h-11"
                     onClick={() => {
                       setUserMenuOpen(false);
                       openSettings("devices");
                     }}
                   >
-                    <Smartphone className="size-4 text-dl-text-secondary" strokeWidth={1.75} />
-                    活跃设备与安全
+                    <MonitorSmartphone className="size-4 text-dl-text-secondary" strokeWidth={1.75} />
+                    设备登记
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="w-full justify-start gap-2"
+                    className="w-full justify-start gap-2 max-compact:min-h-11"
                     onClick={() => {
                       setUserMenuOpen(false);
                       openSettings("qr");
                     }}
                   >
-                    <QrCode className="size-4 text-dl-text-secondary" strokeWidth={1.75} />
-                    手机扫码登录
+                    <Smartphone className="size-4 text-dl-text-secondary" strokeWidth={1.75} />
+                    Android 登录指引
                   </Button>
                   <div className="h-px bg-dl-border-hairline" />
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    className="w-full justify-start gap-2"
-                    onClick={() => {
-                      setUserMenuOpen(false);
-                      void logout();
-                    }}
-                  >
-                    <LogOut className="size-4" strokeWidth={1.75} />
-                    退出当前账号
-                  </Button>
+                  <PrivateRoomAction action="logout">
+                    <Button variant="danger" size="sm" className="w-full justify-start gap-2">
+                      <LogOut className="size-4" strokeWidth={1.75} />
+                      退出当前账号
+                    </Button>
+                  </PrivateRoomAction>
                 </>
               ) : (
                 <>

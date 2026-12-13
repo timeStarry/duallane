@@ -26,8 +26,8 @@ The user-facing product has two lanes:
 
 ## Start Developing
 
-Prerequisites are Node.js 22, Corepack/pnpm 10, the pinned Go 1.26/toolchain
-1.26.11 backend toolchain, Git, and (for host-run Workspace/media work) a CGO
+Prerequisites are Node.js 22, Corepack/pnpm 10, the pinned Go 1.26.12
+backend toolchain, Git, and (for host-run Workspace/media work) a CGO
 compiler, `pkg-config`, and libvips headers/runtime. See the [backend validation
 prerequisites](docs/backend/VALIDATION.md#3-candidate-go-gates-and-evidence)
 before running host Go gates. Create a short-lived branch from current
@@ -53,7 +53,8 @@ The development-only `/__design` route is the live component workbench for the
 new UI. It imports production components and supports theme and interaction
 review. See the [implemented frontend architecture](docs/design/ui-ux-rewrite/ARCHITECTURE.md)
 and [verification record](docs/design/ui-ux-rewrite/PRODUCTION_VERIFICATION.md)
-for the current branch's implementation and acceptance status.
+for the original rewrite. The [cross-client review](docs/design/ui-ux-rewrite/IM_CONTINUITY_REVIEW.md)
+tracks subsequent conversation changes, verification and remaining limits.
 
 Before opening a pull request, run the gate required for the affected code. The
 common full checks are:

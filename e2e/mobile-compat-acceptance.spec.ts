@@ -175,6 +175,12 @@ test("actual mobile message-list prefetch preserves Go unread until the latest r
     const latestId = await postPeer("第二条未读");
     await expect.poll(unread).toBe(2);
     host = await attachHumanHost(page, owner, baseURL!, 10100);
+    // A dark in-app override on a light host used to leave the send icon white on pale gray.
+    await page.addInitScript(() => {
+      localStorage.setItem("duallane-v1-appearance", JSON.stringify({
+        preference: "dark", accent: "graphite", transparency: "solid", reducedMotion: true,
+      }));
+    });
     await page.goto(mobileURL);
     await expect(page.getByRole("heading", { name: "消息", exact: true })).toBeVisible();
     const badge = page.getByTestId(`conv-unread-${conversationId}`);
@@ -194,6 +200,27 @@ test("actual mobile message-list prefetch preserves Go unread until the latest r
     expect(host.reads[0].status).toBe(200);
     expect(host.reads[0].body).toMatchObject({ ok: true, conversationId, lastReadMessageId: latestId, unreadCount: 0 });
     await expect.poll(unread).toBe(0);
+    await expect(page.locator("html")).toHaveAttribute("data-theme-mode", "dark");
+    await expect(page.locator("html")).toHaveAttribute("data-accent", "graphite");
+    const composer = page.getByLabel("消息输入框", { exact: true });
+    await composer.fill("对比度检查");
+    const send = page.getByRole("button", { name: "发送消息", exact: true });
+    await expect(send).toBeEnabled();
+    const contrast = await send.evaluate((element) => {
+      const luminance = (css: string) => {
+        const [r, g, b] = (css.match(/\d+/g) || []).slice(0, 3).map((value) => {
+          const c = Number(value) / 255;
+          return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const style = getComputedStyle(element);
+      const bg = luminance(style.backgroundColor);
+      const fg = luminance(getComputedStyle(element.querySelector("svg") ?? element).color);
+      return (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+    });
+    expect(contrast).toBeGreaterThanOrEqual(4.5);
+    await composer.clear();
     await page.getByRole("button", { name: "返回会话列表", exact: true }).click();
     await expect(page.getByRole("heading", { name: "消息", exact: true })).toBeVisible();
     await postPeer("返回列表后的新消息");

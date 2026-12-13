@@ -438,6 +438,20 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
     }
   });
 
+  it("accepts only canonical unpadded encodings for all supported AES key sizes", async () => {
+    for (const length of [22, 32, 43]) {
+      const { key } = await deriveAesKey("A".repeat(length));
+      expect(key.type).toBe("secret");
+    }
+    for (const value of ["A".repeat(21), "B".repeat(22), "B".repeat(43), "A".repeat(42) + "/", "A".repeat(43) + "="]) {
+      await expect(deriveAesKey(value)).rejects.toThrow();
+    }
+    for (const suffix of ["&k=duplicate", "&unused", "%20", "&"]) {
+      const invite = extractP2PRoomFromUrl({ pathname: "/r/one", hash: "#k=" + "A".repeat(43) + suffix });
+      await expect(deriveAesKey(invite!.keyStr)).rejects.toThrow();
+    }
+  });
+
   it("extracts P2P roomId and #k= fragment key from both /direct/:roomId and /r/:roomId", () => {
     expect(
       extractP2PRoomFromUrl({
@@ -1142,7 +1156,8 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
         );
       }
       if (url === "/api/v1/preferences" && method === "PUT") {
-        return new Response(body || "{}", { status: 200 });
+        expect(JSON.parse(body || "{}").preferences.pinnedConversationIds).toEqual(["conv_grp_peer"]);
+        return new Response(JSON.stringify({ saved: true }), { status: 200 });
       }
       if (url === "/api/v1/conversations/conv_grp_peer/leave" && method === "POST") {
         return new Response(JSON.stringify({ ok: true, conversationId: "conv_grp_peer" }), {
@@ -1481,7 +1496,7 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
     expect(workbenchHtml).toContain('data-testid="theme-swatch-graphite"');
   });
 
-  it("single-shot v1 bootstrap skips waterfall round-trips and hydrates cached shell instantly", async () => {
+  it("single-shot bootstrap waits for the current actor before restoring their last conversation", async () => {
     const prevWsInitial = { ...useWorkspaceStore.getInitialState() };
     useWorkspaceStore.setState(prevWsInitial);
     const origWindow = (globalThis as unknown as { window?: unknown }).window;
@@ -1544,7 +1559,7 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
 
     try {
       (globalThis as unknown as { window: unknown }).window = {
-        location: { protocol: "https:", host: "duallane.tsio.top", pathname: "/workspace", search: "" },
+        location: { protocol: "https:", host: "duallane.tsio.top", pathname: "/workspace", search: "", hash: "" },
         localStorage: fakeLocalStorage,
       };
 
@@ -1555,9 +1570,15 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
       expect(ensureSavedSpy).not.toHaveBeenCalled();
       expect(getPrefsSpy).not.toHaveBeenCalled();
       expect(syncSpy).not.toHaveBeenCalled();
-      expect(memStorage.has("duallane:v1:shell-snapshot:v1")).toBe(true);
+      useWorkspaceStore.getState().selectConversation("conv_grp_fast");
+      const selectionKey = "duallane:v1:last-conversation:v2";
+      expect(JSON.parse(memStorage.get(selectionKey)!)).toEqual({
+        userId: "usr_fast_1",
+        activeConversationId: "conv_grp_fast",
+      });
+      expect(memStorage.has("duallane:v1:shell-snapshot:v1")).toBe(false);
 
-      // 2. Warm reload on /workspace: hydrates cached shell synchronously BEFORE network resolves
+      // Local entries cannot stand in for an authenticated bootstrap.
       useWorkspaceStore.setState(prevWsInitial);
       let resolveSlowBootstrap!: (val: Record<string, unknown>) => void;
       vi.spyOn(apiV1, "getBootstrap").mockImplementation(
@@ -1568,9 +1589,9 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
       );
 
       const pendingBootstrap = useWorkspaceStore.getState().bootstrapWorkspace();
-      expect(useWorkspaceStore.getState().authStatus).toBe("authenticated");
-      expect(useWorkspaceStore.getState().connectionStatus).toBe("reconnecting");
-      expect(useWorkspaceStore.getState().conversations.conv_grp_fast?.title).toBe("极速协作群");
+      expect(useWorkspaceStore.getState().authStatus).toBe("checking");
+      expect(useWorkspaceStore.getState().currentUser).toBeNull();
+      expect(useWorkspaceStore.getState().conversations).toEqual({});
 
       resolveSlowBootstrap({
         auth: {
@@ -1588,10 +1609,12 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
       await pendingBootstrap;
       expect(useWorkspaceStore.getState().connectionStatus).toBe("connected");
 
-      // 3. Logout wipes cached shell snapshot immediately
+      expect(useWorkspaceStore.getState().activeConversationId).toBe("conv_grp_fast");
+
+      // Sign-out clears the last selected conversation.
       vi.spyOn(apiV1, "logout").mockResolvedValue({ ok: true });
       await useWorkspaceStore.getState().logout();
-      expect(memStorage.has("duallane:v1:shell-snapshot:v1")).toBe(false);
+      expect(memStorage.has(selectionKey)).toBe(false);
     } finally {
       (globalThis as unknown as { window: unknown }).window = origWindow;
       vi.restoreAllMocks();
@@ -1884,7 +1907,7 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
         </TooltipProvider>
       );
       expect(afterEditHtml).toContain("编辑成功后的新内容");
-      expect(afterEditHtml).toContain("(已编辑)");
+      expect(afterEditHtml).toContain("已编辑");
       expect(afterEditHtml).not.toContain("修改前的原始文案");
 
       // 5. Bot conversation DOES show Slash button
@@ -2089,8 +2112,8 @@ describe("DualLane v1.0 QA Acceptance Suite", () => {
       expect(afterReadAndTypingHtml).toContain('data-receipt-status="read"');
       expect(afterReadAndTypingHtml).not.toContain('data-receipt-status="sent"');
       expect(afterReadAndTypingHtml).toContain('data-testid="header-typing-status"');
-      expect(afterReadAndTypingHtml).toContain('data-testid="timeline-typing-bar"');
-      expect(afterReadAndTypingHtml).toContain("Astra 正在思考…");
+      expect(afterReadAndTypingHtml).not.toContain('data-testid="timeline-typing-bar"');
+      expect(afterReadAndTypingHtml.match(/Astra 正在思考…/g)).toHaveLength(1);
 
       // 4. Recall own message + Feishu-style "重新编辑"
       await useWorkspaceStore

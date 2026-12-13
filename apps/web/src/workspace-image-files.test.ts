@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isPreviewableImageMimeType, renamePastedImageFiles } from "./workspace-image-files";
+import { canPreviewWorkspaceImage, isPreviewableImageMimeType, isStickerImageMimeType, renamePastedImageFiles } from "./workspace-image-files";
 
 describe("workspace pasted images", () => {
   const pastedAt = new Date(2026, 7, 6, 15, 4, 5);
@@ -28,6 +28,18 @@ describe("workspace pasted images", () => {
       "粘贴图片-20260806-150405.jpg",
       "粘贴图片-20260806-150405-2.webp"
     ]);
+  });
+
+  it("limits automatic requests to previewable formats and leaves downloads to the user", () => {
+    for (const type of ["png", "jpeg", "webp", "gif", "bmp", "avif"]) {
+      expect(canPreviewWorkspaceImage(`image/${type}`, "/api/workspace/files/id/preview")).toBe(true);
+      expect(isStickerImageMimeType(`image/${type}`)).toBe(type !== "avif");
+    }
+    expect(canPreviewWorkspaceImage("image/png", "blob:https://example.test/image")).toBe(true);
+    expect(canPreviewWorkspaceImage("image/png", "  ")).toBe(false);
+    expect(canPreviewWorkspaceImage("image/svg+xml", "/image")).toBe(false);
+    expect(canPreviewWorkspaceImage("image/png", "/api/workspace/files/file/download?original=1")).toBe(false);
+    expect(canPreviewWorkspaceImage("image/png", "/api/workspace/files/download/preview")).toBe(true);
   });
 
   it("uses the same allowlist for message and file-library previews", () => {

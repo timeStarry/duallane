@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { extractP2PRoomFromUrl, scrubP2PRoomFromUrl } from "@/shared/lib/p2p-lane";
+import { canPreviewWorkspaceImage } from "@/workspace-image-files";
+import { extractP2PRoomFromUrl, safeInlineImageMime, scrubP2PRoomFromUrl } from "@/shared/lib/p2p-lane";
 
 export type LaneId = "workspace" | "p2p";
 export type EntryView = "entry" | "workspace";
@@ -25,6 +26,7 @@ export interface LightboxItem {
   width?: number;
   height?: number;
   sourceMessageId?: string;
+  threadRootId?: string;
   conversationId?: string;
 }
 
@@ -36,6 +38,8 @@ interface LaneUIState {
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
   inspectorThreadRootId: string | null;
+  inspectorReplyId: string | null;
+  directMatch: { messageId: string; epoch: number } | null;
   inspectorFile: LightboxItem | null;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
@@ -56,7 +60,7 @@ interface LaneUIState {
   setEntryView: (view: EntryView, pushHistory?: boolean) => void;
   setMobileView: (view: "list" | "chat") => void;
   setThemeMode: (mode: ThemeMode) => void;
-  openThreadInspector: (rootMessageId: string) => void;
+  openThreadInspector: (rootMessageId: string, replyId?: string) => void;
   openDetailsInspector: () => void;
   openFileInspector: (file: LightboxItem) => void;
   closeInspector: () => void;
@@ -167,6 +171,34 @@ export function extractSharedEmotePackIdFromLocation(
   return match ? match[1] : "";
 }
 
+function closedMedia() {
+  return { lightboxOpen: false, lightboxItems: [] as LightboxItem[], lightboxIndex: 0 };
+}
+
+// Route changes also happen through browser history, outside setActiveLane.
+export function laneViewChanges(previous: LaneId, next: LaneId) {
+  if (previous === next) return {};
+  return {
+    ...closedMedia(),
+    searchOpen: false, searchConversationId: null, directMatch: null,
+    inspectorOpen: false, inspectorThreadRootId: null, inspectorReplyId: null,
+    inspectorFile: null, profileModalUserId: null,
+  };
+}
+
+export function discardUnavailableMedia(unavailable: (file: LightboxItem) => boolean) {
+  const lane = useLaneStore.getState();
+  const discardFile = lane.inspectorFile && unavailable(lane.inspectorFile);
+  const kept = lane.lightboxItems.filter((item) => !unavailable(item));
+  const changed = kept.length !== lane.lightboxItems.length;
+  if (!changed && !discardFile) return;
+  const index = kept.indexOf(lane.lightboxItems[lane.lightboxIndex]);
+  useLaneStore.setState({
+    ...(discardFile && { inspectorFile: null, ...(lane.inspectorTab === "file" && { inspectorOpen: false }) }),
+    ...(changed && (index < 0 ? closedMedia() : { lightboxItems: kept, lightboxIndex: index })),
+  });
+}
+
 export const useLaneStore = create<LaneUIState>((set, get) => ({
   activeLane: inferLaneFromLocation(),
   entryView: inferEntryViewFromLocation(),
@@ -175,6 +207,8 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
   inspectorOpen: false,
   inspectorTab: "details",
   inspectorThreadRootId: null,
+  inspectorReplyId: null,
+  directMatch: null,
   inspectorFile: null,
   settingsOpen: false,
   settingsTab: "appearance",
@@ -187,9 +221,7 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
   contactsOpen: false,
   profileModalUserId: null,
   pendingMention: null,
-  lightboxOpen: false,
-  lightboxItems: [],
-  lightboxIndex: 0,
+  ...closedMedia(),
 
   setActiveLane: (activeLane) => {
     if (typeof window !== "undefined" && window.location && window.history?.replaceState) {
@@ -210,7 +242,11 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
         }
       }
     }
-    set(activeLane === "workspace" ? { activeLane, entryView: "workspace" } : { activeLane });
+    set((s) => ({
+      activeLane,
+      entryView: activeLane === "workspace" ? "workspace" : s.entryView,
+      ...laneViewChanges(s.activeLane, activeLane),
+    }));
   },
   setEntryView: (entryView, pushHistory = false) => {
     if (typeof window !== "undefined" && window.location) {
@@ -225,7 +261,10 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
         }
       }
     }
-    set({ activeLane: "workspace", entryView });
+    set({
+      ...laneViewChanges(get().activeLane, "workspace"),
+      activeLane: "workspace", entryView, searchOpen: false, searchConversationId: null, directMatch: null,
+    });
   },
   setMobileView: (mobileView) => {
     if (mobileView === "list") {
@@ -238,16 +277,19 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
     applyThemeToDocument(themeMode);
     set({ themeMode });
   },
-  openThreadInspector: (rootMessageId) =>
+  openThreadInspector: (rootMessageId, replyId) =>
     set({
       inspectorOpen: true,
       inspectorTab: "thread",
+      inspectorFile: null,
       inspectorThreadRootId: rootMessageId,
+      inspectorReplyId: replyId ?? null,
     }),
   openDetailsInspector: () =>
     set({
       inspectorOpen: true,
       inspectorTab: "details",
+      inspectorFile: null,
     }),
   openFileInspector: (file) =>
     set({
@@ -255,7 +297,7 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
       inspectorTab: "file",
       inspectorFile: file,
     }),
-  closeInspector: () => set({ inspectorOpen: false }),
+  closeInspector: () => set({ inspectorOpen: false, inspectorReplyId: null, inspectorThreadRootId: null, inspectorFile: null }),
   openSettings: (tab) =>
     set((s) => ({
       settingsOpen: true,
@@ -289,11 +331,7 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
     })),
   closeAdminConsole: () => set({ adminConsoleOpen: false }),
   setAdminConsoleTab: (adminConsoleTab) => set({ adminConsoleTab }),
-  setSearchOpen: (searchOpen) =>
-    set((s) => ({
-      searchOpen,
-      searchConversationId: searchOpen ? s.searchConversationId : null,
-    })),
+  setSearchOpen: (searchOpen) => set({ searchOpen, searchConversationId: null }),
   openSearchInConversation: (conversationId) =>
     set({
       searchOpen: true,
@@ -305,8 +343,14 @@ export const useLaneStore = create<LaneUIState>((set, get) => ({
   requestMention: (conversationId, userId, label) =>
     set({ pendingMention: { conversationId, userId, label, nonce: Date.now() } }),
   clearPendingMention: () => set({ pendingMention: null }),
-  openLightbox: (lightboxItems, lightboxIndex) =>
-    set({ lightboxOpen: true, lightboxItems, lightboxIndex }),
-  closeLightbox: () => set({ lightboxOpen: false }),
+  openLightbox: (attachments, index) => {
+    const lightboxItems = attachments.filter((item) =>
+      item.conversationId ? canPreviewWorkspaceImage(item.mimeType, item.url) : item.url && safeInlineImageMime(item.mimeType)
+    );
+    const lightboxIndex = lightboxItems.indexOf(attachments[index]);
+    if (lightboxIndex < 0) return;
+    set({ lightboxOpen: true, lightboxItems, lightboxIndex });
+  },
+  closeLightbox: () => set(closedMedia()),
   setLightboxIndex: (lightboxIndex) => set({ lightboxIndex }),
 }));

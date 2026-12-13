@@ -50,7 +50,7 @@ try {
     const timeline = page.getByTestId("workspace-timeline-scroll");
     const bottomDistance = () => timeline.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
     await expect.poll(bottomDistance).toBeLessThan(3);
-    const composer = page.getByRole("combobox");
+    const composer = page.getByRole("combobox", { name: "发送消息到 导航验收群" });
     await composer.fill("@");
     const menu = page.getByTestId("mention-autocomplete-popover");
     await expect(menu).toBeVisible();
@@ -100,13 +100,14 @@ try {
     await expect.poll(() => page.evaluate(() => window.chatFixture.ws.getState().conversations["chat-a"].unreadCount)).toBe(0);
     // Leave, receive real-shaped events while inactive, return to latest with a stable unread anchor.
     await timeline.evaluate((el) => { el.scrollTop = 0; });
-    await page.evaluate(() => { const { ws, append } = window.chatFixture; ws.getState().selectConversation("chat-b"); for (let i = 0; i < 15; i++) append(`new-${i}`); ws.getState().selectConversation("chat-a"); });
+    await page.evaluate(() => { const { ws, append } = window.chatFixture; ws.getState().selectConversation("chat-b"); for (let i = 0; i < 30; i++) append(`new-${i}`); ws.getState().selectConversation("chat-a"); });
     await expect.poll(bottomDistance).toBeLessThan(3);
     const banner = page.getByTestId("return-unread-banner");
-    await expect(banner).toHaveText("15 条新消息");
+    const firstUnread = timeline.locator('[data-message-id="new-0"]');
+    await expect(firstUnread).not.toBeInViewport();
+    await expect(banner).toHaveText("30 条新消息");
     await page.screenshot({ path: output + `unread-${width}.png` });
     await banner.click();
-    const firstUnread = timeline.locator('[data-message-id="new-0"]');
     const divider = timeline.getByRole("separator", { name: "以下为新消息" });
     await expect.poll(() => divider.evaluate((el) => {
       const parent = el.closest('[data-testid="workspace-timeline-scroll"]');
@@ -114,7 +115,8 @@ try {
       const viewport = parent.getBoundingClientRect();
       return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
     })).toBe(true);
-    assert.equal(await firstUnread.evaluate((el) => el.previousElementSibling?.textContent), "以下为新消息");
+    await expect(firstUnread).toBeInViewport({ ratio: 1 });
+    assert.equal(await firstUnread.evaluate((el) => el.previousElementSibling?.textContent), "以下为新消息 · 30 条");
     await page.screenshot({ path: output + `unread-divider-${width}.png` });
     await expect(banner).toHaveCount(0);
     if (await bottomButton.isVisible()) await bottomButton.click();
@@ -124,10 +126,11 @@ try {
     await page.evaluate(() => { const f = window.chatFixture; f.lane.getState().setActiveLane("p2p"); });
     await page.evaluate(() => { const f = window.chatFixture; f.append("lane-new-1"); f.append("lane-new-2"); });
     await page.evaluate(() => window.chatFixture.lane.getState().setActiveLane("workspace"));
-    await expect(banner).toHaveText("2 条新消息");
+    await expect(divider).toHaveText("以下为新消息 · 2 条");
+    await expect(divider).toBeInViewport({ ratio: 1 });
+    await expect(banner).toHaveCount(0);
     await expect.poll(bottomDistance).toBeLessThan(3);
     await expect.poll(() => page.evaluate(() => window.chatFixture.ws.getState().conversations["chat-a"].unreadCount)).toBe(0);
-    await page.getByRole("button", { name: "关闭新消息提示" }).click();
     await page.evaluate(() => window.chatFixture.lane.getState().setActiveLane("p2p"));
     await page.evaluate(() => window.chatFixture.lane.getState().setActiveLane("workspace"));
     await expect(banner).toHaveCount(0);
@@ -137,8 +140,9 @@ try {
       assert.equal(await page.evaluate(() => window.chatFixture.ws.getState().conversations["chat-a"].unreadCount), 1);
       await page.evaluate(() => { const f = window.chatFixture; f.ws.getState().selectConversation("chat-a"); f.lane.getState().setMobileView("chat"); });
       await expect.poll(bottomDistance).toBeLessThan(3);
-      await expect(banner).toHaveText("1 条新消息");
-      await page.getByRole("button", { name: "关闭新消息提示" }).click();
+      await expect(divider).toHaveText("以下为新消息 · 1 条");
+      await expect(divider).toBeInViewport({ ratio: 1 });
+      await expect(banner).toHaveCount(0);
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
     if (width !== 1280) {
@@ -187,11 +191,11 @@ try {
         tail: messagesByConv["chat-a"].slice(-4).map((message) => message.id),
       };
     }), { timeout: 10000 }).toEqual({ history: "ready", firstUnread: "async-new-0", tail: ["async-new-0", "async-new-1", "async-new-2", "after-enter"] });
-    await expect(banner).toBeEnabled();
-    await expect(banner).toHaveText("3 条新消息");
+    await expect(divider).toHaveText("以下为新消息 · 3 条");
+    await expect(divider).toBeInViewport({ ratio: 1 });
+    await expect(banner).toHaveCount(0);
     await expect(timeline.locator('[data-message-id="after-enter"]')).toHaveCount(1);
     await expect.poll(bottomDistance).toBeLessThan(3);
-    await banner.click();
     await expect.poll(() => timeline.locator('[data-message-id="async-new-0"]').evaluate((el) => {
       const list = el.closest('[data-testid="workspace-timeline-scroll"]');
       return el.getBoundingClientRect().top >= list.getBoundingClientRect().top && el.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom;
@@ -231,8 +235,30 @@ try {
       ws.getState().selectConversation("chat-a");
     });
     await expect(banner).toHaveText("150 条新消息 · 当前可回看 85 条");
+    await page.route(historyURL, async (route) => {
+      if (new URL(route.request().url()).searchParams.get("around") !== "outside-window") return route.fallback();
+      await route.fulfill({ json: { messages: [{
+        id: "outside-window", conversationId: "chat-a", authorId: "member-1", kind: "user",
+        plainText: "本次未读的第一条", createdAt: "2026-11-17T06:00:00Z",
+      }] } });
+    });
+    await page.evaluate(() => window.chatFixture.ws.setState({ isPreviewMode: false }));
     await banner.click();
-    await expect(timeline.getByRole("separator", { name: "当前可回看的新消息" })).toBeVisible();
+    const partial = timeline.getByRole("separator", { name: "当前可回看的新消息" });
+    await expect(timeline.locator('[role="separator"] + [data-message-id="outside-window"]')).toBeInViewport({ ratio: 1 });
+    await expect(partial).toHaveText("当前可回看的新消息 · 86 条");
+    await expect(page.getByRole("button", { name: "继续加载后续消息" })).toBeVisible();
+    // Replacing this visit's pages must not restore its consumed shortcut.
+    await page.evaluate(() => window.chatFixture.ws.setState((s) => ({
+      messagesByConv: { ...s.messagesByConv, "chat-a": s.messagesByConv["chat-a"].slice(-10) },
+    })));
+    await expect(partial).toHaveText("当前可回看的新消息 · 10 条");
+    await expect(banner).toHaveCount(0);
+    await page.evaluate(() => window.chatFixture.ws.setState((s) => ({
+      messagesByConv: { ...s.messagesByConv, "chat-a": [] },
+    })));
+    await expect(partial).toHaveCount(0);
+    await expect(banner).toHaveCount(0);
     await page.close();
     console.log(`PASS chat navigation ${width}px`);
   }

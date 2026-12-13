@@ -1,7 +1,29 @@
 # 清晰双轨正式前端：实现边界
 
-日期：2026-09-11。本文描述当前分支中的正式代码；当前体验规则见 [规范入口](README.md)，提交验证见 [PR 验证记录](PR_VERIFICATION.md)。[页面精修](PAGE_REFINEMENT.md)、[会话一致性](CONVERSATION_PARITY.md) 与 [首轮验收](PRODUCTION_VERIFICATION.md) 仅记录相应阶段的调整和证据。
-它不把设计原型、工作台中的合成数据或分支代码等同于已经发布的服务。
+## 当前 Web 入口与会话边界
+
+2026-12-12 更新。基于 `909efac` 的本轮实现仍在开发分支。发布范围与回退条件见[双端评审](IM_CONTINUITY_REVIEW.md)，浏览器身份约定见[会话生命周期](WORKSPACE_SESSION_CONTINUITY.md)。
+
+```text
+main.tsx
+  ├─ initializeV1Theme → shared/theme/vibrancy.ts + v1.css
+  ├─ React.StrictMode → ErrorBoundary → app/AppV1.tsx
+  │   ├─ 登录、直连邀请、身份检查与跨标签页状态变化
+  │   └─ 按需加载 app/ConversationShell.tsx，切换身份时重建工作台
+  │       ├─ PrimaryRail + ConversationSidebar
+  │       ├─ TimelinePane + InspectorPane + CommandSearchModal
+  │       └─ 按需加载 SettingsModal、MediaLightbox、SpaceAdminConsole
+  └─ /__design → WorkbenchV1，仅开发构建
+```
+
+- [前端入口](../../../apps/web/src/main.tsx)与[工作台](../../../apps/web/src/app/ConversationShell.tsx)决定实际运行路径。共享控件位于 `shared/ui`。主题读取 `@duallane/design-tokens` 的五套强调色，支持明暗、透明度与减弱动态效果。主题变化保留会话和输入。桌面侧栏宽度保存在本机的 `dl_sidebar_width_v1`。
+- `entities/lane` 管理当前通道和弹层。`entities/workspace` 管理服务端快照、实时事件、历史窗口与已读状态。私密直连的内容仅留在本机当前房间，搜索不得复用共享空间的网络请求。后端对共享消息、附件和回放逐次核对可见范围。
+- `widgets` 负责展示和交互。上传、编辑、多选、搜索、话题和媒体列表各自持有请求或操作状态。带用户归属的草稿、滚动位置和补传游标在切换账号后隔离。服务端独立检查会话和权限。设备登记与登录会话有不同生命周期。
+- 历史模块仍保留在源码树中。评审新增交互时从真实入口追踪依赖，避免把只修改旧 `App.tsx` 或旧主题目录的结果当作当前 Web 覆盖。
+
+---
+
+以下章节保存 **2026-09-11 历史实现**，供追溯当时的模块名、主题和路由。当前运行路径以本页上半部分和[规范入口](README.md)为准。历史检查记录见 [PR 验证](PR_VERIFICATION.md)、[页面精修](PAGE_REFINEMENT.md)、[会话一致性](CONVERSATION_PARITY.md)与[首轮验收](PRODUCTION_VERIFICATION.md)。
 
 ## 生产入口与依赖方向
 

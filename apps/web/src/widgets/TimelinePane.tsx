@@ -1,3 +1,4 @@
+import { ForwardMessageDialog } from "./ForwardMessageDialog";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -36,33 +37,26 @@ import {
   ShieldCheck,
   Slash,
   Smile,
-  Square,
   UserCheck,
   Upload,
   X,
 } from "lucide-react";
-import { motion, AnimatePresence } from "motion/react";
-import { isSingleImageEmoteText, renderMessageParts } from "@/emotes";
 import { isImeCompositionEnter } from "@/workspace-composer-ime";
 import { useEmoteStore } from "@/entities/emote/store";
 import { useLaneStore } from "@/entities/lane/store";
 import {
   useWorkspaceStore,
   type V1Message,
-  type V1MessageAttachment,
 } from "@/entities/workspace/store";
 import { apiV1, type BotCommandSpec } from "@/shared/lib/api-v1";
-import { renderChatMarkdown } from "@/shared/lib/chat-markdown";
+import { useCompactViewport } from "@/shared/lib/use-compact-viewport";
 import {
   analyzeLongMessage,
   useDisplayPrefsStore,
 } from "@/shared/lib/display-prefs";
-import { triggerBrowserDownload } from "@/shared/lib/download";
-import {
-  createSafeP2PBlobUrl,
-  safeInlineImageMime,
-  scrubP2PRoomFromUrl,
-} from "@/shared/lib/p2p-lane";
+import { formatAttachmentSize, triggerBrowserDownload } from "@/shared/lib/download";
+import { scrubP2PRoomFromUrl } from "@/shared/lib/p2p-lane";
+import { canPreviewWorkspaceImage } from "@/workspace-image-files";
 import { useRecentEmojisStore } from "@/shared/lib/recent-emojis-v1";
 import {
   Avatar,
@@ -75,6 +69,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   DropdownMenu,
@@ -86,9 +81,19 @@ import {
   Input,
   Popover,
   PopoverContent,
+  PopoverAnchor,
   PopoverTrigger,
   Tooltip,
 } from "@/shared/ui";
+import { PrivateMessageBubble } from "@/widgets/PrivateMessageBubble";
+import { PrivateRoomAction } from "@/widgets/PrivateRoomAction";
+import { canForwardMessage, useMessageSelection } from "@/widgets/useMessageSelection";
+import { useWorkspaceMessageEdit } from "@/widgets/useWorkspaceMessageEdit";
+import {
+  appendDraftMention, BROADCAST_WARNING, canEditMessageBody, changeDraftReply, editDraftText, unsafeMemberBroadcast,
+} from "@/entities/workspace/draft-mentions";
+import type { DraftMention } from "@/shared/lib/draft-db";
+import { useWorkspaceUploads } from "@/widgets/useWorkspaceUploads";
 import { DualLaneCardKit } from "@/widgets/DualLaneCardKit";
 import { WorkspaceCardView } from "@/widgets/WorkspaceCardView";
 import {
@@ -102,9 +107,13 @@ import {
 } from "@/widgets/EmoteSystem";
 import { cn } from "@/shared/lib/cn";
 import { useAutocompleteScroll } from "@/shared/lib/autocomplete-scroll";
+import { EMPTY_GAPS, visibleHistoryGaps } from "@/entities/workspace/history-window";
+import { HistoryGap, HistoryNotice } from "./HistoryControls";
+import { SearchReturnButton } from "./SearchReturnButton";
 import { isReadAnchor, resolveReturnUnread, unreadMessage } from "@/entities/workspace/unread";
+import { timelineContinuations } from "@/features/conversation/message-grouping";
 
-const GROUP_WINDOW_MS = 5 * 60 * 1000;
+const DIRECT_BOTTOM_THRESHOLD = 52;
 const HUGE_PASTE_CHAR_THRESHOLD = 6000;
 const TIMELINE_BOTTOM_DISTANCE = 48;
 const EMPTY_MESSAGES: V1Message[] = [];
@@ -120,6 +129,26 @@ function atTimelineBottom(timeline: HTMLElement): boolean {
   return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= TIMELINE_BOTTOM_DISTANCE;
 }
 
+function fitComposerHeight(field: HTMLTextAreaElement) {
+  // An empty textarea measures its (visually hidden) long placeholder as wrapped text.
+  field.style.height = "";
+  if (field.value) field.style.height = `${Math.min(132, field.scrollHeight)}px`;
+}
+
+function insertComposerText(
+  field: HTMLInputElement | HTMLTextAreaElement | null,
+  text: string,
+  commit: (value: string, cursor: number) => void,
+  range?: { start: number; end: number },
+) {
+  if (!field) return;
+  const start = range?.start ?? field.selectionStart ?? field.value.length;
+  // Keep the native selection even when the picker has taken focus.
+  field.setRangeText(text, start, range?.end ?? field.selectionEnd ?? start, "end");
+  commit(field.value, start + text.length);
+  field.focus({ preventScroll: true });
+}
+
 function isSameLocalCalendarDay(isoA: string, isoB: string): boolean {
   const dA = new Date(isoA);
   const dB = new Date(isoB);
@@ -130,6 +159,10 @@ function isSameLocalCalendarDay(isoA: string, isoB: string): boolean {
     dA.getDate() === dB.getDate()
   );
 }
+
+const messageClock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hour12: false,
+});
 
 function formatDateDividerLabel(iso: string): string {
   const target = new Date(iso);
@@ -150,29 +183,503 @@ function formatDateDividerLabel(iso: string): string {
   return `${target.getFullYear()}年${target.getMonth() + 1}月${target.getDate()}日`;
 }
 
-function isGroupedPair(a?: V1Message, b?: V1Message): boolean {
-  if (!a || !b) return false;
-  if (a.recalledAt || b.recalledAt) return false;
-  if (a.kind === "system" || b.kind === "system") return false;
-  if (a.senderId !== b.senderId) return false;
-  if (a.card || b.card) return false;
-  if (!isSameLocalCalendarDay(a.createdAt, b.createdAt)) return false;
-  const delta = Math.abs(new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  return Number.isFinite(delta) && delta <= GROUP_WINDOW_MS;
-}
-
 const DEFAULT_FALLBACK_SLASH_COMMANDS: BotCommandSpec[] = [
   { command: "summarize", description: "总结对话与线程要点" },
   { command: "poll", description: "发起交互式投票卡片" },
 ];
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+export function TimelinePane() {
+  const sessionEpoch = useWorkspaceStore((state) => state.sessionEpoch);
+  // Retire every account-scoped edit and upload, without remounting the
+  // independent private reader when the Workspace socket loses its session.
+  return (
+    <>
+      <WorkspaceTimelinePane key={sessionEpoch} />
+      <PrivateTimelinePane />
+    </>
+  );
 }
 
-export function TimelinePane() {
+function PrivateTimelinePane() {
+  const { activeLane, directMatch, mobileView, setMobileView, setSearchOpen } = useLaneStore();
+  const {
+    p2pRoom,
+    p2pSessionEpoch,
+    createP2PRoom,
+    p2pMessages,
+    p2pDraft,
+    setP2PDraft,
+    sendP2PMessage,
+    sendP2PFile,
+  } = useWorkspaceStore();
+  const [isComposingIme, setIsComposingIme] = useState(false);
+  useIsomorphicLayoutEffect(() => {
+    setIsComposingIme(false);
+  }, [activeLane, p2pSessionEpoch]);
+  const [copyFeedback, setCopyFeedback] = useState<{ epoch: number; copied: boolean } | null>(null);
+  useEffect(() => {
+    if (!copyFeedback) return;
+    const timer = window.setTimeout(() => setCopyFeedback(null), copyFeedback.copied ? 1800 : 4500);
+    return () => window.clearTimeout(timer);
+  }, [copyFeedback]);
+  const directComposerRef = useRef<HTMLInputElement | null>(null);
+  const [privateUpload, setPrivateUpload] = useState<{ epoch: number; error?: string } | null>(null);
+  const p2pScrollRef = useRef<HTMLDivElement | null>(null);
+  const p2pContentRef = useRef<HTMLDivElement | null>(null);
+  const pinnedP2PRoomRef = useRef<{ epoch: number; lastId?: string } | null>(null);
+  const [showDirectJump, setShowDirectJump] = useState(false);
+  // Null follows the latest message. Zero is a valid position at the start of history.
+  const directReadingTop = useRef<number | null>(null);
+  const p2pFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const setDirectFollowing = useCallback((following: boolean) => {
+    const wasFollowing = directReadingTop.current === null;
+    directReadingTop.current = following ? null : Math.max(0, p2pScrollRef.current?.scrollTop ?? 0);
+    if (following !== wasFollowing) setShowDirectJump(!following);
+  }, []);
+
+  const jumpToDirectBottom = useCallback(() => {
+    setDirectFollowing(true);
+    const list = p2pScrollRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [setDirectFollowing]);
+
+  const lastDirectMessage = p2pMessages.at(-1);
+  const lastDirectId = lastDirectMessage?.id;
+  const lastDirectOwn = lastDirectMessage?.isOwn;
+  useIsomorphicLayoutEffect(() => {
+    const previous = pinnedP2PRoomRef.current;
+    if (activeLane !== "p2p") {
+      if (previous?.epoch !== p2pSessionEpoch) setDirectFollowing(true);
+      return;
+    }
+    pinnedP2PRoomRef.current = { epoch: p2pSessionEpoch, lastId: lastDirectId };
+    // A queued message changing from sent to delivered is not a new send.
+    const newSend = lastDirectId !== previous?.lastId && lastDirectOwn;
+    const top = directReadingTop.current;
+    if (previous?.epoch !== p2pSessionEpoch || !previous.lastId || top === null || newSend) {
+      jumpToDirectBottom();
+    } else {
+      const list = p2pScrollRef.current;
+      if (list && list.clientHeight && list.scrollTop !== top) list.scrollTop = top;
+    }
+  }, [activeLane, mobileView, p2pSessionEpoch, lastDirectId, lastDirectOwn, jumpToDirectBottom, setDirectFollowing]);
+
+  const directTarget = activeLane === "p2p" && directMatch?.epoch === p2pSessionEpoch
+    ? directMatch.messageId : null;
+
+  useEffect(() => {
+    if (!directMatch) return;
+    const row = directTarget && p2pScrollRef.current?.querySelector<HTMLElement>(
+      `[data-direct-message-id="${CSS.escape(directTarget)}"]`
+    );
+    if (row) {
+      row.scrollIntoView({ block: "center" });
+      const list = p2pScrollRef.current;
+      if (list && list.clientHeight > 0) {
+        setDirectFollowing(list.scrollHeight - list.clientHeight - list.scrollTop < DIRECT_BOTTOM_THRESHOLD);
+      }
+    }
+    const timer = window.setTimeout(() => {
+      if (useLaneStore.getState().directMatch === directMatch) useLaneStore.setState({ directMatch: null });
+    }, row ? 2400 : 0);
+    return () => window.clearTimeout(timer);
+  }, [directMatch, directTarget, setDirectFollowing]);
+
+  const hasP2PMessages = p2pMessages.length > 0;
+  useEffect(() => {
+    if (
+      activeLane !== "p2p" ||
+      typeof ResizeObserver === "undefined" ||
+      !p2pContentRef.current ||
+      !p2pScrollRef.current
+    ) {
+      return;
+    }
+    const scrollEl = p2pScrollRef.current;
+    const contentEl = p2pContentRef.current;
+    const observer = new ResizeObserver(() => {
+      if (!scrollEl.clientHeight) return;
+      if (directReadingTop.current === null) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      } else if (scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop <= 1) {
+        setDirectFollowing(true);
+      }
+    });
+    observer.observe(contentEl);
+    observer.observe(scrollEl);
+    return () => observer.disconnect();
+  }, [activeLane, p2pSessionEpoch, hasP2PMessages, setDirectFollowing]);
+
+  if (activeLane === "p2p") {
+    const peerStatusLabel = p2pRoom
+      ? p2pRoom.status === "peer_connected"
+        ? "对端已连接 · 2/2 在线"
+        : p2pRoom.status === "waiting_peer"
+          ? "等待对端加入 · 仅本机在线 1/2"
+          : p2pRoom.status === "connecting"
+            ? "正在连接信令服务…"
+            : p2pRoom.status === "room_not_found"
+              ? "房间不存在或已过期"
+              : p2pRoom.status === "room_full"
+                ? "房间已满 (2/2)"
+                : "信令未连接"
+      : "";
+
+    const hasRoomError =
+      p2pRoom &&
+      (p2pRoom.status === "room_not_found" ||
+        p2pRoom.status === "room_full" ||
+        p2pRoom.status === "disconnected" ||
+        p2pRoom.status === "error");
+
+    const copiedLink = copyFeedback?.epoch === p2pSessionEpoch && copyFeedback.copied;
+    const copyFailed = copyFeedback?.epoch === p2pSessionEpoch && !copyFeedback.copied;
+    const isCurrentRoom = () => useWorkspaceStore.getState().p2pSessionEpoch === p2pSessionEpoch;
+    const copyInvite = async () => {
+      if (!isCurrentRoom() || !p2pRoom?.shareUrl) return;
+      try {
+        await navigator.clipboard.writeText(p2pRoom.shareUrl);
+        if (isCurrentRoom()) setCopyFeedback({ epoch: p2pSessionEpoch, copied: true });
+      } catch {
+        if (isCurrentRoom()) setCopyFeedback({ epoch: p2pSessionEpoch, copied: false });
+      }
+    };
+    const p2pFileError = privateUpload?.epoch === p2pSessionEpoch ? privateUpload.error : "";
+    const uploadingP2PFile = privateUpload?.epoch === p2pSessionEpoch && !p2pFileError;
+    const handleP2PFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      if (files.length === 0) return;
+      if (!isCurrentRoom()) return;
+      setPrivateUpload({ epoch: p2pSessionEpoch });
+      try {
+        for (const file of files) {
+          if (!isCurrentRoom()) return;
+          await sendP2PFile(file);
+        }
+        if (isCurrentRoom()) setPrivateUpload(null);
+      } catch (err) {
+        if (isCurrentRoom()) setPrivateUpload({
+          epoch: p2pSessionEpoch,
+          error: err instanceof Error ? err.message : "加密文件发送失败",
+        });
+      }
+    };
+
+    return (
+      <section
+        aria-label="私密直连对话"
+        className={cn(
+          "flex flex-1 flex-col min-w-0 min-h-0 h-full bg-dl-surface-canvas/35",
+          mobileView === "list" && "max-compact:hidden"
+        )}
+      >
+        <header className="dl-glass-chrome border-b border-dl-border-hairline px-5 max-compact:px-3.5 max-narrow:px-2.5 py-3 max-narrow:py-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <IconButton
+                variant="ghost"
+                size="sm"
+                className="hidden max-compact:inline-flex max-compact:size-11 shrink-0"
+                onClick={() => {
+                  scrubP2PRoomFromUrl("/");
+                  setMobileView("list");
+                }}
+                label="返回列表"
+              >
+                <ChevronLeft className="size-4" strokeWidth={2} />
+              </IconButton>
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-dl-lane-direct/16 text-dl-lane-direct max-narrow:hidden">
+                <ShieldCheck className="size-[18px]" strokeWidth={1.9} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h1 className="truncate text-sm font-semibold text-dl-text-primary">
+                  {p2pRoom ? (
+                    <>
+                      <span className="max-compact:hidden">{`私密直连 · #${p2pRoom.roomId}`}</span>
+                      <span className="hidden max-compact:inline">{`直连 #${p2pRoom.roomId.slice(0, 7)}`}</span>
+                    </>
+                  ) : "私密直连"}
+                </h1>
+              </div>
+            </div>
+
+            {p2pRoom && (
+              <div className="flex items-center gap-1 shrink-0">
+                <IconButton
+                  variant="ghost"
+                  className="hidden shrink-0 max-compact:inline-flex max-compact:size-11"
+                  label="查找直连消息"
+                  onClick={() => setSearchOpen(true)}
+                >
+                  <Search className="size-[18px]" strokeWidth={1.85} />
+                </IconButton>
+                {p2pRoom.shareUrl && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    aria-label={copiedLink ? "已复制链接" : "复制加密链接"}
+                    className="gap-1.5 shrink-0 max-compact:h-11 max-narrow:w-11 max-narrow:px-0"
+                    onClick={() => void copyInvite()}
+                  >
+                    {copiedLink ? (
+                      <>
+                        <Check className="size-3.5 shrink-0 text-dl-success" strokeWidth={2} />
+                        <span className="max-narrow:hidden">已复制链接</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="size-3.5 shrink-0" strokeWidth={1.8} />
+                        <span className="max-narrow:hidden">复制加密链接</span>
+                      </>
+                    )}
+                  </Button>
+                )}
+                <PrivateRoomAction action="leave">
+                  <IconButton
+                    variant="ghost"
+                    size="sm"
+                    className="shrink-0 text-dl-text-secondary hover:text-dl-danger max-compact:size-11"
+                    label="退出直连房间"
+                  >
+                    <LogOut className="size-4" strokeWidth={1.85} />
+                  </IconButton>
+                </PrivateRoomAction>
+              </div>
+            )}
+          </div>
+
+          {p2pRoom && (
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+              <span
+                data-testid="p2p-peer-status"
+                role="status"
+                aria-live="polite"
+                className={cn(
+                  "inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold",
+                  p2pRoom.status === "peer_connected"
+                    ? "bg-dl-success/16 text-dl-success"
+                    : p2pRoom.status === "waiting_peer" || p2pRoom.status === "connecting"
+                      ? "bg-dl-warning/16 text-dl-warning"
+                      : "bg-dl-danger/14 text-dl-danger"
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full shrink-0",
+                    p2pRoom.status === "peer_connected"
+                      ? "bg-dl-success"
+                      : p2pRoom.status === "waiting_peer" || p2pRoom.status === "connecting"
+                        ? "bg-dl-warning"
+                        : "bg-dl-danger"
+                  )}
+                />
+                <span className="truncate">{peerStatusLabel}</span>
+              </span>
+              <span className="truncate text-[11px] text-dl-lane-direct">
+                指纹 {p2pRoom.keyFingerprint}
+              </span>
+            </div>
+          )}
+        </header>
+
+        {copyFailed && (
+          <div role="status" className="bg-warning-soft px-4 py-2 text-sm text-warning">
+            未能复制，请在地址栏复制完整邀请链接。
+          </div>
+        )}
+        {hasRoomError && p2pRoom && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dl-danger/25 bg-dl-danger/10 px-5 max-compact:px-3 py-2 text-xs text-dl-danger">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="size-4 shrink-0" strokeWidth={2} />
+              <span className="break-words">
+                {p2pRoom.errorMessage || "直连房间连接异常，请重新创建加密房间。"}
+              </span>
+            </div>
+            <PrivateRoomAction action="replace">
+              <Button size="sm" variant="secondary" className="shrink-0 max-compact:h-11">
+                重新创建加密房间
+              </Button>
+            </PrivateRoomAction>
+          </div>
+        )}
+
+        {p2pRoom?.keyMismatchWarning && (
+          <div className="flex items-start gap-2 border-b border-dl-warning/30 bg-dl-warning/12 px-5 max-compact:px-3 py-2 text-xs text-dl-warning">
+            <AlertCircle className="size-4 shrink-0 mt-0.5" strokeWidth={2} />
+            <span>
+              检测到无法解密的对端密文：双方链接中的 #k= 密钥不一致，请重新复制完整加密链接发送给对方。
+            </span>
+          </div>
+        )}
+
+        <div
+          ref={p2pScrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            if (el.clientHeight > 0) setDirectFollowing(dist < DIRECT_BOTTOM_THRESHOLD);
+          }}
+          className="dl-scroll flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-5 max-compact:px-3 py-4 [overflow-anchor:none]"
+        >
+          {!p2pRoom ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-dl-lane-direct/14 text-dl-lane-direct">
+                <ShieldCheck className="size-6" strokeWidth={1.75} />
+              </div>
+              <div className="text-sm font-semibold text-dl-text-primary">
+                创建端到端加密临时会话
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25"
+                onClick={() => void createP2PRoom()}
+              >
+                <Plus className="size-3.5" strokeWidth={2} />
+                立即创建加密房间
+              </Button>
+            </div>
+          ) : p2pMessages.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+              <div className="dl-glass-elevated w-full max-w-md rounded-2xl border border-dl-border-hairline p-5 max-narrow:p-3.5 space-y-2.5">
+                <div className="text-sm font-semibold text-dl-text-primary">
+                  {hasRoomError
+                    ? "加密房间不可用"
+                    : p2pRoom.status === "peer_connected"
+                      ? "对端已连接 · 2/2 在线"
+                      : "等待对端加入（1/2）"}
+                </div>
+                {(hasRoomError || p2pRoom.status !== "peer_connected") && (
+                  <p className="text-xs leading-relaxed text-dl-text-secondary">
+                    {hasRoomError
+                      ? p2pRoom.errorMessage || "链接中的房间或密钥已失效，请重新创建加密房间。"
+                      : "复制下方邀请链接发送给对方，即可开始加密对话。"}
+                  </p>
+                )}
+                {p2pRoom.status !== "peer_connected" && !hasRoomError && p2pRoom.shareUrl && (
+                  <div className="pt-1">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="max-w-full gap-1.5 border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25"
+                      onClick={() => void copyInvite()}
+                    >
+                      <Copy className="size-3.5 shrink-0" strokeWidth={1.8} />
+                      <span className="truncate">
+                        {copiedLink ? "已复制邀请链接" : "复制邀请链接"}
+                      </span>
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div ref={p2pContentRef} className="space-y-2.5 min-w-0">
+              {p2pMessages.map((message) => (
+                <PrivateMessageBubble
+                  key={message.id}
+                  message={message}
+                  highlighted={directTarget === message.id}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+
+        {p2pRoom && (
+          <div className="relative px-5 max-compact:px-3 max-narrow:px-2.5 pb-4 max-narrow:pb-3 pt-1.5 space-y-1.5">
+            {showDirectJump && hasP2PMessages && (
+              <IconButton
+                type="button"
+                variant="secondary"
+                label="回到最新消息"
+                className="dl-glass-elevated absolute right-4 -top-12 z-20 size-11 rounded-full border border-dl-border-hairline text-dl-lane-direct shadow-md"
+                onClick={jumpToDirectBottom}
+              >
+                <ArrowDown className="size-5" strokeWidth={2} />
+              </IconButton>
+            )}
+            {p2pFileError && (
+              <div className="rounded-xl border border-dl-danger/30 bg-dl-danger/10 px-3 py-1.5 text-xs text-dl-danger">
+                {p2pFileError}
+              </div>
+            )}
+            <form
+              key={p2pSessionEpoch}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (isCurrentRoom() && !isComposingIme) void sendP2PMessage(p2pDraft);
+              }}
+              className="dl-glass-pill flex items-center gap-1.5 rounded-2xl border border-dl-border-hairline px-3 max-narrow:px-2 py-2 max-narrow:py-1.5"
+            >
+              <input
+                ref={p2pFileInputRef}
+                type="file"
+                className="hidden"
+                aria-label="选择端到端加密传输文件"
+                onChange={(e) => void handleP2PFileSelect(e)}
+              />
+              <IconButton
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="shrink-0 rounded-xl text-dl-text-secondary hover:text-dl-lane-direct max-compact:size-11"
+                disabled={Boolean(hasRoomError) || uploadingP2PFile}
+                label="发送加密文件"
+                onClick={() => p2pFileInputRef.current?.click()}
+              >
+                <Paperclip className="size-4" strokeWidth={1.85} />
+              </IconButton>
+              <EmoteStickerPopover
+                lane="p2p"
+                disabled={Boolean(hasRoomError) || isComposingIme}
+                onInsertText={(text) => {
+                  if (isCurrentRoom() && !isComposingIme) insertComposerText(directComposerRef.current, text, setP2PDraft);
+                }}
+              />
+              <input
+                ref={directComposerRef}
+                value={p2pDraft}
+                onCompositionStart={() => setIsComposingIme(true)}
+                onCompositionEnd={() => setIsComposingIme(false)}
+                onChange={(e) => setP2PDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  // A single-line input otherwise implicitly submits its form
+                  // when Safari confirms an IME candidate with Enter.
+                  if ((isComposingIme && e.key === "Enter") || isImeCompositionEnter(e.nativeEvent)) e.preventDefault();
+                }}
+                placeholder={p2pRoom.status === "peer_connected" ? "直连消息" : "连接后发送"}
+                aria-label="发送端到端加密消息"
+                className="min-w-0 flex-1 bg-transparent text-sm max-compact:min-h-11 max-compact:text-base text-dl-text-primary placeholder:text-dl-text-tertiary focus:outline-none"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="secondary"
+                aria-label={p2pRoom.status === "peer_connected" ? "加密发送" : "暂存待发"}
+                disabled={!p2pDraft.trim() || Boolean(hasRoomError)}
+                className="shrink-0 gap-1.5 max-compact:h-11 max-narrow:px-2.5 border-transparent bg-dl-lane-direct text-dl-on-direct hover:brightness-105 disabled:opacity-40"
+              >
+                <SendHorizontal className="size-3.5 shrink-0" strokeWidth={2} />
+                <span className="max-narrow:hidden">
+                  {p2pRoom.status === "peer_connected" ? "加密发送" : "暂存待发"}
+                </span>
+                <span className="hidden max-narrow:inline">
+                  {p2pRoom.status === "peer_connected" ? "发送" : "暂存"}
+                </span>
+              </Button>
+            </form>
+          </div>
+        )}
+      </section>
+    );
+  }
+  return null;
+}
+
+function WorkspaceTimelinePane() {
   const {
     activeLane,
     entryView,
@@ -197,7 +704,6 @@ export function TimelinePane() {
     currentUser,
     members,
     conversations,
-    conversationOrder,
     activeConversationId,
     conversationEntry,
     connectionStatus,
@@ -207,32 +713,26 @@ export function TimelinePane() {
     loadingOlderByConv,
     highlightedMessageId,
     drafts,
-    editingMessageId,
+    sessionEpoch,
     typingByConv,
     recalledDrafts,
+    recalledMessageIds,
     setDraft,
     loadOlderMessages,
-    loadMessagesAround,
+    historyGapsByConv,
+    historyTarget,
+    dismissHistoryTarget,
+    loadConversationMessages,
     markVisibleConversationRead,
-    setEditingMessageId,
+    retryWorkspaceMessage,
     sendWorkspaceMessage,
-    editWorkspaceMessage,
     recallWorkspaceMessage,
     toggleReaction,
     togglePinMessage,
-    forwardMessage,
     jumpToMessage,
     clearHighlightedMessage,
     triggerCardAction,
     setMemberRemark,
-    p2pRoom,
-    createP2PRoom,
-    leaveP2PRoom,
-    p2pMessages,
-    p2pDraft,
-    setP2PDraft,
-    sendP2PMessage,
-    sendP2PFile,
   } = useWorkspaceStore();
   const {
     collapseImagesByDefault,
@@ -244,19 +744,8 @@ export function TimelinePane() {
   } = useDisplayPrefsStore();
 
   const [pinIndex, setPinIndex] = useState(0);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [forwardMsgId, setForwardMsgId] = useState<string | null>(null);
-  const [forwardMsgIds, setForwardMsgIds] = useState<string[]>([]);
-  const [forwardFilter, setForwardFilter] = useState("");
-  const [forwardTargetConvId, setForwardTargetConvId] = useState<string>("");
-  const [forwarding, setForwarding] = useState(false);
-  const [selectModeConvId, setSelectModeConvId] = useState<string | null>(null);
-  const [selectedMsgIds, setSelectedMsgIds] = useState<string[]>([]);
+  const reactionAfterMenuRef = useRef<string | null>(null);
   const [openReactionPickerMsgId, setOpenReactionPickerMsgId] = useState<string | null>(null);
-  const selectMode = Boolean(activeConversationId && selectModeConvId === activeConversationId);
-  const setSelectMode = (enabled: boolean) => {
-    setSelectModeConvId(enabled && activeConversationId ? activeConversationId : null);
-  };
   const [remarkModalTarget, setRemarkModalTarget] = useState<{
     userId: string;
     displayName: string;
@@ -265,7 +754,7 @@ export function TimelinePane() {
   const [remarkModalDraft, setRemarkModalDraft] = useState("");
   const [savingRemarkModal, setSavingRemarkModal] = useState(false);
   const [hugePasteByConv, setHugePasteByConv] = useState<
-    Record<string, { text: string; preDraft: string } | undefined>
+    Record<string, { text: string; offset: number; replaced: string } | undefined>
   >({});
   const [isComposingIme, setIsComposingIme] = useState(false);
   const [topicsPopoverOpen, setTopicsPopoverOpen] = useState(false);
@@ -284,60 +773,47 @@ export function TimelinePane() {
       }>
     >
   >({});
-  const [replyToByConv, setReplyToByConv] = useState<Record<string, string | undefined>>({});
-  const replyToId = activeConversationId
-    ? activeConversationId in replyToByConv
-      ? replyToByConv[activeConversationId]
-      : drafts[activeConversationId]?.replyToMessageId
-    : undefined;
-  const setReplyToId = useCallback(
-    (nextId: string | undefined) => {
-      if (!activeConversationId) return;
-      setReplyToByConv((prev) => ({ ...prev, [activeConversationId]: nextId }));
-    },
-    [activeConversationId]
-  );
+  const draftEntry = activeConversationId ? drafts[activeConversationId] : undefined;
+  const replyToId = draftEntry?.replyToMessageId;
 
-  // Consume @mention requests triggered from MemberProfileModal
-  useEffect(() => {
-    if (!pendingMention || !activeConversationId || pendingMention.conversationId !== activeConversationId) {
-      return;
-    }
-    const existing = useWorkspaceStore.getState().drafts[activeConversationId]?.text || "";
-    const mentionToken = `@${pendingMention.label} `;
-    const next = existing && !existing.endsWith(" ") ? `${existing} ${mentionToken}` : `${existing}${mentionToken}`;
-    setDraft(activeConversationId, next, replyToId);
-    clearPendingMention();
-    requestAnimationFrame(() => composerRef.current?.focus());
-  }, [activeConversationId, clearPendingMention, pendingMention, replyToId, setDraft]);
-  const [pendingAttachmentsByConv, setPendingAttachmentsByConv] = useState<
-    Record<string, V1MessageAttachment[]>
-  >({});
-  const [uploadingWorkspaceFile, setUploadingWorkspaceFile] = useState(false);
-  const [workspaceUploadErrorByConv, setWorkspaceUploadErrorByConv] = useState<
-    Record<string, string>
-  >({});
-  const [uploadingP2PFile, setUploadingP2PFile] = useState(false);
-  const [p2pFileError, setP2PFileError] = useState("");
-  const [cursorPos, setCursorPos] = useState(0);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const selectedDraftRange = useRef<{ start: number; end: number } | undefined>(undefined);
+  const {
+    pendingAttachments, uploadingWorkspaceFile, workspaceUploadError,
+    uploadWorkspaceFiles, removePendingAttachment, clearPendingAttachments,
+  } = useWorkspaceUploads(activeConversationId, sessionEpoch);
+  const [cursorPos, setCursorPos] = useState<number | null>(null);
   const [mentionMenuIdx, setMentionMenuIdx] = useState(0);
   const [slashMenuIdx, setSlashMenuIdx] = useState(0);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState("");
+  const composerKey = `${activeLane}:${sessionEpoch}:${activeConversationId}`;
+  useIsomorphicLayoutEffect(() => {
+    setCursorPos(null);
+    selectedDraftRange.current = undefined;
+    setDismissedTriggerKey("");
+    setMentionMenuIdx(0);
+    setSlashMenuIdx(0);
+    setIsComposingIme(false);
+  }, [composerKey]);
+
   const [convBotCommandsByConv, setConvBotCommandsByConv] = useState<
     Record<string, BotCommandSpec[]>
   >({});
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const [typingClockTick, setTypingClockTick] = useState(0);
   const [foreground, setForeground] = useState(isForegroundDocument);
   const [dismissedUnreadRevision, setDismissedUnreadRevision] = useState<number | null>(null);
   const [consumedUnreadRevision, setConsumedUnreadRevision] = useState<number | null>(null);
+  const unreadDividerRef = useRef<HTMLDivElement | null>(null);
+  const unreadBarRef = useRef<HTMLDivElement | null>(null);
+  const pendingUnreadJump = useRef<string | null>(null);
+  const localUnreadJump = useRef<number | null>(null);
   const [returnUnread, setReturnUnread] = useState<(ReturnType<typeof resolveReturnUnread> & { revision: number }) | null>(null);
   const [seenIncomingState, setSeenIncomingState] = useState<{
     revision: number | undefined;
     ids: ReadonlySet<string>;
   }>({ revision: undefined, ids: new Set() });
-  const [compactViewport, setCompactViewport] = useState(() => typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 760px)").matches));
+  const compactViewport = useCompactViewport();
   const chatVisible = activeLane === "workspace" && entryView === "workspace" && (!compactViewport || mobileView === "chat");
   const canReadTimeline = chatVisible && foreground && !(compactViewport && inspectorOpen) && !settingsOpen &&
     !adminConsoleOpen && !searchOpen && !lightboxOpen;
@@ -355,19 +831,15 @@ export function TimelinePane() {
     populated: false,
   });
   const isNearBottomRef = useRef<boolean>(true);
-  const p2pScrollRef = useRef<HTMLDivElement | null>(null);
-  const p2pContentRef = useRef<HTMLDivElement | null>(null);
-  const pinnedP2PRoomRef = useRef<{ roomId: string | null; populated: boolean }>({
-    roomId: null,
-    populated: false,
-  });
-  const p2pIsNearBottomRef = useRef<boolean>(true);
-  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const wsFileInputRef = useRef<HTMLInputElement | null>(null);
-  const p2pFileInputRef = useRef<HTMLInputElement | null>(null);
   const latestMessageRef = useRef<V1Message | undefined>(undefined);
   const dragDepthRef = useRef(0);
-  const lastTypingSentAtRef = useRef<Record<string, number>>({});
+  const lastTypingSentAtRef = useRef(0);
+  const typingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelTypingNotice = useCallback(() => {
+    clearTimeout(typingTimer.current);
+    typingTimer.current = undefined;
+  }, []);
 
   const activeConv = activeConversationId ? conversations[activeConversationId] : undefined;
   const activeEntry = conversationEntry?.conversationId === activeConversationId ? conversationEntry : null;
@@ -376,6 +848,8 @@ export function TimelinePane() {
     () => rawMessages.filter((message) => !message.hiddenByCurrentUser),
     [rawMessages]
   );
+  const gapIds = (activeConversationId && historyGapsByConv[activeConversationId]) || EMPTY_GAPS;
+  const gaps = useMemo(() => visibleHistoryGaps(rawMessages, gapIds), [rawMessages, gapIds]);
   const liveIncomingIds = activeConversationId ? liveIncomingIdsByConv[activeConversationId] || EMPTY_INCOMING_IDS : EMPTY_INCOMING_IDS;
   const activeSeenIds =
     seenIncomingState.revision === activeEntry?.revision ? seenIncomingState.ids : undefined;
@@ -391,6 +865,8 @@ export function TimelinePane() {
     !entryNavigationConsumed && returnUnread?.revision === activeEntry?.revision ? returnUnread : null;
   const returnBoundaryId = activeReturnUnread?.targetId;
   const unreadBoundaryId = returnBoundaryId || (!isNearBottom ? liveUnreadBelow[0]?.id : undefined);
+  const continuations = useMemo(() => timelineContinuations(rawMessages, gaps, unreadBoundaryId),
+    [rawMessages, gaps, unreadBoundaryId]);
 
   const recordSeenIncoming = useCallback(
     (revision: number | undefined, ids: readonly string[]) => {
@@ -413,18 +889,46 @@ export function TimelinePane() {
     []
   );
   const unreadBoundaryLabel = returnBoundaryId && !activeReturnUnread?.exact ? "当前可回看的新消息" : "以下为新消息";
-  const returnWindowDetail = activeEntry?.history === "failed" ? "暂无法定位"
-    : activeEntry && activeReturnUnread && activeReturnUnread.availableCount < activeEntry.unreadCount
-      ? `当前可回看 ${activeReturnUnread.availableCount} 条` : "";
+  const returnCount = activeReturnUnread?.count ?? activeEntry?.unreadCount ?? 0;
+  const returnWindowDetail = activeReturnUnread && !activeReturnUnread.exact
+    ? `当前可回看 ${activeReturnUnread.availableCount} 条` : "";
+  const completeReturn = activeEntry?.history === "ready" && activeReturnUnread?.exact;
+  const unreadBoundaryCount = returnBoundaryId ? activeReturnUnread?.availableCount : undefined;
+  const watchedUnreadId = completeReturn && chatVisible && !highlightedMessageId && activeEntry.revision !== dismissedUnreadRevision
+    ? returnBoundaryId : undefined;
   const messageMap = useMemo(() => new Map(messages.map((m) => [m.id, m])), [messages]);
-  const draft = activeConversationId ? drafts[activeConversationId]?.text || "" : "";
-  const pendingAttachments = activeConversationId
-    ? pendingAttachmentsByConv[activeConversationId] || []
-    : [];
-  const workspaceUploadError = activeConversationId
-    ? workspaceUploadErrorByConv[activeConversationId] || ""
-    : "";
-
+  const { selectMode, selectedMsgIds, startSelection, toggleSelected, forward, cancelSelection, chooseRecipient, closeRecipient } =
+    useMessageSelection(activeLane === "workspace" ? activeConversationId : null, messageMap);
+  const {
+    editingMsg, editText, editError, editUnchanged, savingEdit, startEdit, setEditText, cancelEdit, saveEdit,
+    editConflict, review, checkingEdit, reviewFailed, reviewEdit, closeReview,
+  } = useWorkspaceMessageEdit(activeConversationId, messageMap);
+  const editingMessageId = editingMsg?.id;
+  useEffect(() => {
+    lastTypingSentAtRef.current = 0;
+    return cancelTypingNotice;
+  }, [cancelTypingNotice, chatVisible, composerKey, editingMessageId]);
+  useEffect(() => {
+    if (activeLane !== "workspace" || !pendingMention || !activeConversationId ||
+        pendingMention.conversationId !== activeConversationId || useLaneStore.getState().pendingMention !== pendingMention) return;
+    clearPendingMention();
+    if (editingMessageId) {
+      useEmoteStore.getState().showToast("编辑消息时不能添加新的提及");
+      return;
+    }
+    const existing = useWorkspaceStore.getState().drafts[activeConversationId];
+    const next = appendDraftMention(existing, pendingMention);
+    setDraft(activeConversationId, next);
+    const field = composerRef.current;
+    requestAnimationFrame(() => {
+      if (field && field === composerRef.current && field.value === next.text) {
+        field.focus({ preventScroll: true });
+        field.setSelectionRange(next.text.length, next.text.length);
+      }
+    });
+  }, [activeLane, activeConversationId, clearPendingMention, editingMessageId, pendingMention, setDraft]);
+  const normalDraft = draftEntry?.text ?? "";
+  const draft = editingMsg ? editText : normalDraft;
   const pinnedMessages = useMemo(() => {
     if (!activeConv) return [];
     return activeConv.pinnedMessageIds
@@ -488,34 +992,25 @@ export function TimelinePane() {
     () => (activeConv ? typingByConv[activeConv.id] || [] : []),
     [activeConv, typingByConv]
   );
-  useEffect(() => {
-    if (rawTypingEntries.length === 0) return;
-    const timer = setInterval(() => setTypingClockTick((n) => n + 1), 1000);
-    return () => clearInterval(timer);
-  }, [rawTypingEntries.length]);
-
   const activeTypingText = useMemo(() => {
-    void typingClockTick;
-    const now = Date.now();
-    const valid = rawTypingEntries.filter(
-      (entry) => entry.userId !== currentUser?.id && entry.expiresAt > now
-    );
-    if (valid.length === 0) return "";
-    if (valid.length === 1) {
-      const item = valid[0]!;
-      return `${item.displayName} ${item.state === "thinking" ? "正在思考…" : "正在输入…"}`;
-    }
-    return `${valid.map((item) => item.displayName).join("、")} 正在输入…`;
-  }, [rawTypingEntries, currentUser?.id, typingClockTick]);
+    const valid = rawTypingEntries.filter((entry) => entry.userId !== currentUser?.id);
+    if (!valid.length) return "";
+    const thinking = valid.filter((item) => item.state === "thinking");
+    const people = thinking.length ? thinking : valid;
+    const names = people.slice(0, 2).map((item) => item.displayName).join("、");
+    return `${names}${people.length > 2 ? `等 ${people.length} 人` : ""} ${thinking.length ? "正在思考…" : "正在输入…"}`;
+  }, [rawTypingEntries, currentUser?.id]);
 
   const mentionAutocomplete = useMemo(() => {
-    if (!activeConv || activeConv.kind === "saved" || editingMessageId) return null;
-    const pos = Math.max(0, Math.min(cursorPos || draft.length, draft.length));
+    if (!activeConv || activeConv.kind === "saved" || editingMessageId || isComposingIme) return null;
+    const pos = Math.max(0, Math.min(cursorPos ?? draft.length, draft.length));
     const before = draft.slice(0, pos);
     const match = /(?:^|\s)@([^\s@]{0,24})$/u.exec(before);
     if (!match) return null;
     const query = match[1] || "";
     const atIndex = pos - query.length - 1;
+    // A recovered personal @所有人 must not default to a broadcast on Enter.
+    if (draftEntry?.mentions?.some((item) => item.start === atIndex && item.label === query)) return null;
     const triggerKey = `mention:${atIndex}:${query}`;
     if (dismissedTriggerKey === triggerKey) return null;
 
@@ -569,10 +1064,11 @@ export function TimelinePane() {
 
     if (items.length === 0) return null;
     return { items, atIndex, endIndex: pos, query, triggerKey };
-  }, [activeConv, cursorPos, currentUser?.id, dismissedTriggerKey, draft, editingMessageId, members]);
+  }, [activeConv, cursorPos, currentUser?.id, dismissedTriggerKey, draft, draftEntry?.mentions, editingMessageId, isComposingIme, members]);
 
   const slashAutocomplete = useMemo(() => {
-    if (!activeConv || !hasBotInConversation || editingMessageId) return null;
+    if (!activeConv || !hasBotInConversation || editingMessageId || isComposingIme) return null;
+    if (cursorPos !== null && cursorPos !== draft.length) return null;
     const match = /^\/([a-z0-9_-]{0,24})$/i.exec(draft);
     if (!match) return null;
     const query = (match[1] || "").toLowerCase();
@@ -586,7 +1082,7 @@ export function TimelinePane() {
     );
     if (items.length === 0) return null;
     return { items, query, triggerKey };
-  }, [activeConv, dismissedTriggerKey, draft, editingMessageId, effectiveSlashCommands, hasBotInConversation]);
+  }, [activeConv, cursorPos, dismissedTriggerKey, draft, editingMessageId, effectiveSlashCommands, hasBotInConversation, isComposingIme]);
 
   const mentionListRef = useAutocompleteScroll({ activeIndex: mentionMenuIdx,
     optionCount: mentionAutocomplete?.items.length ?? 0,
@@ -595,65 +1091,19 @@ export function TimelinePane() {
     optionCount: slashAutocomplete?.items.length ?? 0,
     listKey: slashAutocomplete ? `${activeConversationId}:${slashAutocomplete.triggerKey}` : null });
 
-  useEffect(() => {
-    const query = window.matchMedia?.("(max-width: 760px)");
-    if (!query) return;
-    const update = () => setCompactViewport(query.matches);
-    update(); query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-
-  const uploadWorkspaceFiles = useCallback(
-    async (convId: string, files: File[]) => {
-      if (!convId || files.length === 0) return;
-      setWorkspaceUploadErrorByConv((prev) => ({ ...prev, [convId]: "" }));
-      setUploadingWorkspaceFile(true);
-      try {
-        const uploaded: V1MessageAttachment[] = [];
-        for (const file of files) {
-          if (isPreviewMode) {
-            const bytes = new Uint8Array(await file.arrayBuffer());
-            const blobUrl = createSafeP2PBlobUrl(bytes, file.type);
-            uploaded.push({
-              id: `local-att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              fileName: file.name || `image-${Date.now()}.png`,
-              mimeType: file.type || "application/octet-stream",
-              byteSize: file.size,
-              url: blobUrl,
-              downloadUrl: blobUrl,
-            });
-          } else {
-            const att = await apiV1.uploadWorkspaceFile(convId, file);
-            uploaded.push(att);
-          }
-        }
-        setPendingAttachmentsByConv((prev) => ({
-          ...prev,
-          [convId]: [...(prev[convId] || []), ...uploaded],
-        }));
-      } catch (err) {
-        setWorkspaceUploadErrorByConv((prev) => ({
-          ...prev,
-          [convId]: err instanceof Error ? err.message : "文件上传失败，请稍后重试",
-        }));
-      } finally {
-        setUploadingWorkspaceFile(false);
-      }
-    },
-    [isPreviewMode]
-  );
-
-  const emitHumanTypingThrottled = useCallback(
-    (convId: string, convKind: string) => {
-      if (isPreviewMode || !convId || convKind === "saved") return;
-      const now = Date.now();
-      const lastSent = lastTypingSentAtRef.current[convId] || 0;
-      if (now - lastSent < 2600) return;
-      lastTypingSentAtRef.current[convId] = now;
+  const scheduleTyping = (convId: string, kind: string) => {
+    if (isPreviewMode || kind === "saved" || typingTimer.current !== undefined ||
+        Date.now() - lastTypingSentAtRef.current < 2600) return;
+    // Let a paste followed immediately by Send finish without racing the message.
+    typingTimer.current = setTimeout(() => {
+      typingTimer.current = undefined;
+      const state = useWorkspaceStore.getState();
+      if (document.hidden || state.sessionEpoch !== sessionEpoch || state.activeConversationId !== convId ||
+          !state.drafts[convId]?.text.trim() || useLaneStore.getState().activeLane !== "workspace") return;
+      lastTypingSentAtRef.current = Date.now();
       void apiV1.sendConversationTyping(convId, "typing").catch(() => {});
-    },
-    [isPreviewMode]
-  );
+    }, 250);
+  };
 
   const copyMessagePlainText = async (plainText: string) => {
     const text = plainText || "";
@@ -682,13 +1132,22 @@ export function TimelinePane() {
     }
   };
 
-  // Auto-resize composer textarea height cleanly
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
+    if (composerRef.current) fitComposerHeight(composerRef.current);
+  }, [draft, composerKey, compactViewport]);
+
+  useIsomorphicLayoutEffect(() => {
     const el = composerRef.current;
-    if (!el) return;
-    el.style.height = "0px";
-    el.style.height = `${Math.min(132, Math.max(24, el.scrollHeight))}px`;
-  }, [draft, activeConversationId, activeLane]);
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === el.clientWidth) return;
+      width = el.clientWidth;
+      if (width) fitComposerHeight(el);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [composerKey]);
 
   useEffect(() => {
     const update = () => setForeground(isForegroundDocument());
@@ -752,15 +1211,20 @@ export function TimelinePane() {
   }, [activeConversationId, activeEntry, chatVisible, connectionStatus, highlightedMessageId, messages]);
 
   useIsomorphicLayoutEffect(() => {
-    if (!chatVisible || highlightedMessageId || !activeEntry?.unreadCount || activeEntry.history !== "ready" || entryNavigationConsumed) return;
-    if (activeReturnUnread?.targetId && messages.some((message) => message.id === activeReturnUnread.targetId && unreadMessage(message, currentUser?.id))) return;
+    if (!chatVisible || !activeEntry?.unreadCount || activeEntry.history !== "ready" || entryNavigationConsumed) return;
     const incomingAtEntry = new Set(activeEntry.incomingAtEntry);
     const laterIncomingIds = new Set(liveIncomingIds.filter((id) => !incomingAtEntry.has(id)));
-    const window = resolveReturnUnread(activeEntry, rawMessages, currentUser?.id, laterIncomingIds);
-    if (!activeReturnUnread || activeReturnUnread.targetId !== window.targetId) {
-      setReturnUnread({ ...window, revision: activeEntry.revision });
-    }
-  }, [activeEntry, activeReturnUnread, chatVisible, currentUser?.id, entryNavigationConsumed, highlightedMessageId, liveIncomingIds, messages, rawMessages]);
+    activeSeenIds?.forEach((id) => { if (!incomingAtEntry.has(id)) laterIncomingIds.add(id); });
+    setReturnUnread((previous) => {
+      const batch = previous?.revision === activeEntry.revision ? previous.batch : undefined;
+      const window = resolveReturnUnread(activeEntry, rawMessages, currentUser?.id, laterIncomingIds, {
+        batch, gaps, recalls: recalledMessageIds,
+      });
+      if (previous?.revision === activeEntry.revision && previous.exact && window.exact &&
+          previous.count === window.count && previous.targetId === window.targetId) return previous;
+      return { ...window, revision: activeEntry.revision };
+    });
+  }, [activeEntry, activeSeenIds, chatVisible, currentUser?.id, entryNavigationConsumed, gaps, liveIncomingIds, rawMessages, recalledMessageIds]);
 
   // Follow the live tail if already there, or after an explicit local send.
   // Historical loads and message edits never contribute to the counter.
@@ -787,6 +1251,62 @@ export function TimelinePane() {
       }
     }
   }, [activeConversationId, activeEntry?.history, activeEntry?.revision, canReadTimeline, chatVisible, currentUser?.id, highlightedMessageId, liveIncomingIds, messages, recordSeenIncoming, unreadBoundaryId]);
+
+  const dismissUnreadBar = useCallback((revision: number) => {
+    const timeline = scrollRef.current;
+    const height = unreadBarRef.current?.offsetHeight;
+    if (timeline && height && !isNearBottomRef.current) {
+      // The list expands upwards. Keep the reader's line at its screen position.
+      timeline.scrollTop = Math.max(0, timeline.scrollTop - height);
+    }
+    setDismissedUnreadRevision(revision);
+  }, []);
+
+  // A visible boundary consumes this visit's shortcut, not the divider or read
+  // cursor. Going back to the tail must not announce the same batch again.
+  useIsomorphicLayoutEffect(() => {
+    const timeline = scrollRef.current;
+    const divider = unreadDividerRef.current;
+    const revision = activeEntry?.revision;
+    if (!watchedUnreadId || revision === undefined || !timeline || !divider) return;
+    const view = timeline.getBoundingClientRect();
+    const marker = divider.getBoundingClientRect();
+    const reclaimed = isNearBottomRef.current ? unreadBarRef.current?.offsetHeight ?? 0 : 0;
+    if (marker.height > 0 && marker.top >= view.top - reclaimed && marker.bottom <= view.bottom) {
+      dismissUnreadBar(revision);
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") return;
+    let active = true;
+    const observer = new IntersectionObserver((entries) => {
+      if (active && entries.some((entry) => entry.target === divider && entry.isIntersecting && entry.intersectionRatio >= 0.99)) {
+        dismissUnreadBar(revision);
+      }
+    }, { root: timeline, threshold: 0.99 });
+    observer.observe(divider);
+    return () => { active = false; observer.disconnect(); };
+  }, [activeEntry?.revision, watchedUnreadId, dismissUnreadBar]);
+
+  // Start smooth scrolling only after the bar has left the layout. Chromium
+  // otherwise clamps the old tail during resize and can cancel the animation.
+  useIsomorphicLayoutEffect(() => {
+    const revision = localUnreadJump.current;
+    if (revision === null) return;
+    localUnreadJump.current = null;
+    const timeline = scrollRef.current;
+    const target = unreadDividerRef.current;
+    if (revision !== activeEntry?.revision || revision !== dismissedUnreadRevision || !timeline || !target) return;
+    const offset = target.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+    const top = Math.max(0, timeline.scrollTop + offset - 16);
+    const near = timeline.scrollHeight - timeline.clientHeight - top <= TIMELINE_BOTTOM_DISTANCE;
+    isNearBottomRef.current = near;
+    setIsNearBottom(near);
+    programmaticScrollLockUntilRef.current = near ? 0 : Date.now() + 750;
+    timeline.scrollTo({
+      top,
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    });
+  }, [activeEntry?.revision, dismissedUnreadRevision]);
 
   const readAnchorInfo = useMemo(() => {
     if (!activeConv) return null;
@@ -861,7 +1381,7 @@ export function TimelinePane() {
     needsReadAdvance,
   ]);
 
-  // Observe inner content height shifts (images, stickers, code blocks, cards) to stay locked at bottom
+  // The keyboard and the composer resize the viewport independently of message content.
   const hasWorkspaceMessages = messages.length > 0;
   useEffect(() => {
     if (
@@ -875,605 +1395,55 @@ export function TimelinePane() {
     const scrollEl = scrollRef.current;
     const contentEl = timelineContentRef.current;
     const observer = new ResizeObserver(() => {
+      if (!scrollEl.clientHeight) return;
       if (isNearBottomRef.current && !useWorkspaceStore.getState().highlightedMessageId) {
         scrollEl.scrollTop = scrollEl.scrollHeight;
+      } else if (!isNearBottomRef.current && scrollEl.scrollHeight <= scrollEl.clientHeight) {
+        isNearBottomRef.current = true;
+        setIsNearBottom(true);
       }
     });
     observer.observe(contentEl);
+    observer.observe(scrollEl);
     return () => observer.disconnect();
   }, [activeLane, activeConversationId, hasWorkspaceMessages]);
 
-  // Clean bottom lock for P2P Direct lane
-  useIsomorphicLayoutEffect(() => {
-    if (activeLane !== "p2p") return;
-    const roomId = p2pRoom?.roomId || null;
-    const prevPin = pinnedP2PRoomRef.current;
-    if (prevPin.roomId !== roomId) {
-      p2pIsNearBottomRef.current = true;
-      pinnedP2PRoomRef.current = { roomId, populated: p2pMessages.length > 0 };
-      if (p2pScrollRef.current) {
-        p2pScrollRef.current.scrollTop = p2pScrollRef.current.scrollHeight;
-      }
-      return;
-    }
-    const newest = p2pMessages[p2pMessages.length - 1];
-    if (
-      (!prevPin.populated && p2pMessages.length > 0) ||
-      p2pIsNearBottomRef.current ||
-      newest?.isOwn
-    ) {
-      pinnedP2PRoomRef.current = { roomId, populated: p2pMessages.length > 0 };
-      p2pIsNearBottomRef.current = true;
-      if (p2pScrollRef.current) {
-        p2pScrollRef.current.scrollTop = p2pScrollRef.current.scrollHeight;
-      }
-    }
-  }, [activeLane, p2pMessages, p2pRoom?.roomId]);
-
-  const hasP2PMessages = p2pMessages.length > 0;
-  useEffect(() => {
-    if (
-      activeLane !== "p2p" ||
-      typeof ResizeObserver === "undefined" ||
-      !p2pContentRef.current ||
-      !p2pScrollRef.current
-    ) {
-      return;
-    }
-    const scrollEl = p2pScrollRef.current;
-    const contentEl = p2pContentRef.current;
-    const observer = new ResizeObserver(() => {
-      if (p2pIsNearBottomRef.current) {
-        scrollEl.scrollTop = scrollEl.scrollHeight;
-      }
-    });
-    observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [activeLane, p2pRoom?.roomId, hasP2PMessages]);
-
+  const highlightTarget = highlightedMessageId ? messageMap.get(highlightedMessageId) : undefined;
+  const targetAvailable = !!highlightTarget;
+  const unreadTargetUnavailable = !!highlightedMessageId && (recalledMessageIds.has(highlightedMessageId) ||
+    (!!highlightTarget && !unreadMessage(highlightTarget, currentUser?.id)));
   // Auto-scroll to highlighted message when jumping from Search / Pin / File backlink / Return-Unread
   useEffect(() => {
-    if (!highlightedMessageId || !scrollRef.current) return;
+    if (pendingUnreadJump.current !== historyTarget?.messageId) pendingUnreadJump.current = null;
+    if (!chatVisible || !highlightedMessageId || !scrollRef.current) return;
+    if (pendingUnreadJump.current && unreadTargetUnavailable) {
+      dismissHistoryTarget();
+      return;
+    }
+    if (!targetAvailable && historyTarget?.state !== "loading") {
+      dismissHistoryTarget();
+      return;
+    }
     const escapedId =
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(highlightedMessageId)
         : highlightedMessageId.replace(/["\\]/g, "\\$&");
     const el = scrollRef.current.querySelector(`[data-message-id="${escapedId}"]`);
     if (el) {
-      isNearBottomRef.current = false;
-      setIsNearBottom(false);
-      programmaticScrollLockUntilRef.current = Date.now() + 800;
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      programmaticScrollLockUntilRef.current = 0;
+      el.scrollIntoView({ behavior: "auto", block: "center" });
+      // Centering a visible target can leave scrollTop unchanged and emit no scroll event.
+      const near = atTimelineBottom(scrollRef.current);
+      isNearBottomRef.current = near;
+      setIsNearBottom(near);
       const timer = window.setTimeout(() => {
         clearHighlightedMessage();
       }, 2400);
       return () => window.clearTimeout(timer);
     }
-  }, [highlightedMessageId, messages, clearHighlightedMessage]);
+  }, [chatVisible, highlightedMessageId, historyTarget, targetAvailable, clearHighlightedMessage, dismissHistoryTarget, unreadTargetUnavailable]);
 
-  if (activeLane === "p2p") {
-    const peerStatusLabel = p2pRoom
-      ? p2pRoom.status === "peer_connected"
-        ? "对端已连接 · 2/2 在线"
-        : p2pRoom.status === "waiting_peer"
-          ? "等待对端加入 · 仅本机在线 1/2"
-          : p2pRoom.status === "connecting"
-            ? "正在连接信令服务…"
-            : p2pRoom.status === "room_not_found"
-              ? "房间不存在或已过期"
-              : p2pRoom.status === "room_full"
-                ? "房间已满 (2/2)"
-                : "信令未连接"
-      : "";
-
-    const hasRoomError =
-      p2pRoom &&
-      (p2pRoom.status === "room_not_found" ||
-        p2pRoom.status === "room_full" ||
-        p2pRoom.status === "disconnected" ||
-        p2pRoom.status === "error");
-
-    const handleP2PFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(e.target.files || []);
-      e.target.value = "";
-      if (files.length === 0) return;
-      setP2PFileError("");
-      setUploadingP2PFile(true);
-      try {
-        for (const file of files) {
-          await sendP2PFile(file);
-        }
-      } catch (err) {
-        setP2PFileError(err instanceof Error ? err.message : "加密文件发送失败");
-      } finally {
-        setUploadingP2PFile(false);
-      }
-    };
-
-    return (
-      <section
-        aria-label="私密直连对话"
-        className={cn(
-          "flex flex-1 flex-col min-w-0 min-h-0 h-full bg-dl-surface-canvas/35",
-          mobileView === "list" && "max-compact:hidden"
-        )}
-      >
-        <header className="dl-glass-chrome border-b border-dl-border-hairline px-5 max-compact:px-3.5 max-narrow:px-2.5 py-3 max-narrow:py-2 space-y-1.5">
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <IconButton
-                variant="ghost"
-                size="sm"
-                className="hidden max-compact:inline-flex shrink-0"
-                onClick={() => {
-                  scrubP2PRoomFromUrl("/");
-                  setMobileView("list");
-                }}
-                label="返回列表"
-              >
-                <ChevronLeft className="size-4" strokeWidth={2} />
-              </IconButton>
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-dl-lane-direct/16 text-dl-lane-direct max-narrow:hidden">
-                <ShieldCheck className="size-[18px]" strokeWidth={1.9} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h1 className="truncate text-sm font-semibold text-dl-text-primary">
-                  {p2pRoom ? `私密直连 · #${p2pRoom.roomId}` : "私密直连"}
-                </h1>
-              </div>
-            </div>
-
-            {p2pRoom && (
-              <div className="flex items-center gap-1 shrink-0">
-                {p2pRoom.shareUrl && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    aria-label={copiedLink ? "已复制链接" : "复制加密链接"}
-                    className="gap-1.5 shrink-0 max-narrow:px-2.5"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(p2pRoom.shareUrl);
-                      setCopiedLink(true);
-                      setTimeout(() => setCopiedLink(false), 1800);
-                    }}
-                  >
-                    {copiedLink ? (
-                      <>
-                        <Check className="size-3.5 shrink-0 text-dl-success" strokeWidth={2} />
-                        <span className="max-narrow:hidden">已复制链接</span>
-                        <span className="hidden max-narrow:inline">已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="size-3.5 shrink-0" strokeWidth={1.8} />
-                        <span className="max-narrow:hidden">复制加密链接</span>
-                        <span className="hidden max-narrow:inline">复制</span>
-                      </>
-                    )}
-                  </Button>
-                )}
-                <IconButton
-                  variant="ghost"
-                  size="sm"
-                  className="shrink-0 text-dl-text-secondary hover:text-dl-danger"
-                  label="退出直连房间"
-                  onClick={() => {
-                    leaveP2PRoom();
-                    setMobileView("list");
-                  }}
-                >
-                  <LogOut className="size-4" strokeWidth={1.85} />
-                </IconButton>
-              </div>
-            )}
-          </div>
-
-          {p2pRoom && (
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-              <span
-                data-testid="p2p-peer-status"
-                role="status"
-                aria-live="polite"
-                className={cn(
-                  "inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold",
-                  p2pRoom.status === "peer_connected"
-                    ? "bg-dl-success/16 text-dl-success"
-                    : p2pRoom.status === "waiting_peer" || p2pRoom.status === "connecting"
-                      ? "bg-dl-warning/16 text-dl-warning"
-                      : "bg-dl-danger/14 text-dl-danger"
-                )}
-              >
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full shrink-0",
-                    p2pRoom.status === "peer_connected"
-                      ? "bg-dl-success"
-                      : p2pRoom.status === "waiting_peer" || p2pRoom.status === "connecting"
-                        ? "bg-dl-warning"
-                        : "bg-dl-danger"
-                  )}
-                />
-                <span className="truncate">{peerStatusLabel}</span>
-              </span>
-              <span className="truncate text-[11px] text-dl-lane-direct">
-                指纹 {p2pRoom.keyFingerprint}
-              </span>
-            </div>
-          )}
-        </header>
-
-        {hasRoomError && p2pRoom && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dl-danger/25 bg-dl-danger/10 px-5 max-compact:px-3 py-2 text-xs text-dl-danger">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertCircle className="size-4 shrink-0" strokeWidth={2} />
-              <span className="break-words">
-                {p2pRoom.errorMessage || "直连房间连接异常，请重新创建加密房间。"}
-              </span>
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              className="h-7 shrink-0 text-xs"
-              onClick={() => void createP2PRoom()}
-            >
-              重新创建加密房间
-            </Button>
-          </div>
-        )}
-
-        {p2pRoom?.keyMismatchWarning && (
-          <div className="flex items-start gap-2 border-b border-dl-warning/30 bg-dl-warning/12 px-5 max-compact:px-3 py-2 text-xs text-dl-warning">
-            <AlertCircle className="size-4 shrink-0 mt-0.5" strokeWidth={2} />
-            <span>
-              检测到无法解密的对端密文：双方链接中的 #k= 密钥不一致，请重新复制完整加密链接发送给对方。
-            </span>
-          </div>
-        )}
-
-        <div
-          ref={p2pScrollRef}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-            p2pIsNearBottomRef.current = dist < 160;
-          }}
-          className="dl-scroll flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-5 max-compact:px-3 py-4"
-        >
-          {!p2pRoom ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-dl-lane-direct/14 text-dl-lane-direct">
-                <ShieldCheck className="size-6" strokeWidth={1.75} />
-              </div>
-              <div className="text-sm font-semibold text-dl-text-primary">
-                创建端到端加密临时会话
-              </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                className="border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25"
-                onClick={() => void createP2PRoom()}
-              >
-                <Plus className="size-3.5" strokeWidth={2} />
-                立即创建加密房间
-              </Button>
-            </div>
-          ) : p2pMessages.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-              <div className="dl-glass-elevated w-full max-w-md rounded-2xl border border-dl-border-hairline p-5 max-narrow:p-3.5 space-y-2.5">
-                <div className="text-sm font-semibold text-dl-text-primary">
-                  {hasRoomError
-                    ? "加密房间不可用"
-                    : p2pRoom.status === "peer_connected"
-                      ? "对端已连接 · 2/2 在线"
-                      : "等待对端加入（1/2）"}
-                </div>
-                {(hasRoomError || p2pRoom.status !== "peer_connected") && (
-                  <p className="text-xs leading-relaxed text-dl-text-secondary">
-                    {hasRoomError
-                      ? p2pRoom.errorMessage || "链接中的房间或密钥已失效，请重新创建加密房间。"
-                      : "复制下方邀请链接发送给对方，即可开始加密对话。"}
-                  </p>
-                )}
-                {p2pRoom.status !== "peer_connected" && !hasRoomError && p2pRoom.shareUrl && (
-                  <div className="pt-1">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="max-w-full gap-1.5 border-dl-lane-direct/35 bg-dl-lane-direct/15 text-dl-lane-direct hover:bg-dl-lane-direct/25"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(p2pRoom.shareUrl);
-                        setCopiedLink(true);
-                        setTimeout(() => setCopiedLink(false), 1800);
-                      }}
-                    >
-                      <Copy className="size-3.5 shrink-0" strokeWidth={1.8} />
-                      <span className="truncate">
-                        {copiedLink ? "已复制邀请链接" : "复制邀请链接"}
-                      </span>
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div ref={p2pContentRef} className="space-y-2.5 min-w-0">
-              {p2pMessages.map((msg) => {
-              const isInlineP2PImg = Boolean(
-                msg.attachment && safeInlineImageMime(msg.attachment.mimeType)
-              );
-              const isImageOnlyP2P = !msg.text && isInlineP2PImg;
-              const isJumboP2PSticker = !msg.attachment && isSingleImageEmoteText(msg.text || "");
-              return (
-                <motion.div
-                  key={msg.id}
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.16 }}
-                  className={cn("flex flex-col", msg.isOwn ? "items-end" : "items-start")}
-                >
-                  {!msg.isOwn && (
-                    <span className="mb-1 px-1 text-[11px] font-semibold text-dl-text-secondary">
-                      {msg.senderName}
-                    </span>
-                  )}
-                  <div
-                    data-p2p-message-id={msg.id}
-                    data-delivery-status={msg.deliveryStatus}
-                    data-frameless-image={isImageOnlyP2P ? "true" : undefined}
-                    className={cn(
-                      "max-w-[min(74%,680px)] max-compact:max-w-[88%] min-w-0 overflow-hidden text-[14px] leading-relaxed [overflow-wrap:anywhere] break-words",
-                      isJumboP2PSticker
-                        ? "p-0.5 text-dl-text-primary"
-                        : isImageOnlyP2P
-                        ? "p-0 text-dl-text-primary"
-                        : cn(
-                            "rounded-[18px] px-3.5 py-2 shadow-2xs",
-                            msg.isOwn
-                              ? "rounded-br-[6px] bg-dl-lane-direct text-dl-on-direct"
-                              : "rounded-bl-[6px] dl-glass-elevated border border-dl-border-hairline text-dl-text-primary"
-                          )
-                    )}
-                  >
-                    {msg.text && (
-                      <div
-                        className={cn(
-                          "whitespace-pre-wrap break-words",
-                          isJumboP2PSticker && "dl-jumbo-sticker p-1"
-                        )}
-                      >
-                        {isJumboP2PSticker
-                          ? renderMessageParts(msg.text)
-                          : renderChatMarkdown(msg.text, "p2p", `p2p_${msg.id}`)}
-                      </div>
-                    )}
-
-                    {msg.attachment && (
-                      <div className={cn("space-y-1.5", msg.text && "mt-2")}>
-                        {isInlineP2PImg ? (
-                          <div className="relative inline-block overflow-hidden rounded-2xl ring-1 ring-black/8 dark:ring-white/10 shadow-xs">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              className="h-auto w-full overflow-hidden rounded-2xl p-0"
-                              aria-label={`预览图片 ${msg.attachment.fileName}`}
-                              onClick={() =>
-                                openLightbox(
-                                  [
-                                    {
-                                      id: msg.id,
-                                      url: msg.attachment!.blobUrl,
-                                      downloadUrl: msg.attachment!.blobUrl,
-                                      fileName: msg.attachment!.fileName,
-                                      mimeType: msg.attachment!.mimeType,
-                                      byteSize: msg.attachment!.byteSize,
-                                    },
-                                  ],
-                                  0
-                                )
-                              }
-                            >
-                              <img
-                                src={msg.attachment.blobUrl}
-                                alt={msg.attachment.fileName}
-                                className="max-h-64 max-w-full rounded-2xl object-contain"
-                              />
-                            </Button>
-                            {isImageOnlyP2P && (
-                              <div className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium tabular-nums text-white shadow-xs">
-                                <span>
-                                  {new Date(msg.createdAt).toLocaleTimeString([], {
-                                    hour: "2-digit",
-                                    minute: "2-digit",
-                                  })}
-                                </span>
-                                {msg.isOwn && (
-                                  <span className="inline-flex items-center">
-                                    {msg.deliveryStatus === "delivered" ? (
-                                      <CheckCheck className="size-3.5" strokeWidth={2.1} />
-                                    ) : msg.deliveryStatus === "sent" ? (
-                                      <Check className="size-3" strokeWidth={2} />
-                                    ) : msg.deliveryStatus === "failed" ? (
-                                      <AlertCircle className="size-3 text-red-300" strokeWidth={2} />
-                                    ) : (
-                                      <Clock className="size-3" strokeWidth={2} />
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div
-                            className={cn(
-                              "flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-xs",
-                              msg.isOwn
-                                ? "border-current/25 bg-black/10 text-dl-on-direct"
-                                : "border-dl-border-hairline bg-dl-surface-subtle/65 text-dl-text-primary"
-                            )}
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <FileText className="size-4 shrink-0 opacity-85" strokeWidth={1.8} />
-                              <div className="min-w-0">
-                                <div className="truncate font-medium max-w-[160px]">
-                                  {msg.attachment.fileName}
-                                </div>
-                                <div className="text-[10px] opacity-80">
-                                  {formatBytes(msg.attachment.byteSize)}
-                                </div>
-                              </div>
-                            </div>
-                            <IconButton
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              className={cn(
-                                "size-7 shrink-0 rounded-lg",
-                                msg.isOwn && "text-dl-on-direct hover:bg-black/15"
-                              )}
-                              label={`下载 ${msg.attachment.fileName}`}
-                              onClick={() =>
-                                triggerBrowserDownload(
-                                  msg.attachment!.blobUrl,
-                                  msg.attachment!.fileName
-                                )
-                              }
-                            >
-                              <Download className="size-3.5" strokeWidth={2} />
-                            </IconButton>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {!isImageOnlyP2P && (
-                      <div
-                        className={cn(
-                          "mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums",
-                          msg.isOwn && !isJumboP2PSticker ? "opacity-90" : "text-dl-text-tertiary"
-                        )}
-                      >
-                        <span>
-                          {new Date(msg.createdAt).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </span>
-                        {msg.isOwn && (
-                          <span className="inline-flex items-center gap-0.5 font-medium">
-                            {msg.deliveryStatus === "delivered" ? (
-                              <>
-                                <CheckCheck className="size-3.5" strokeWidth={2.1} />
-                                <span>对端已收</span>
-                              </>
-                            ) : msg.deliveryStatus === "sent" ? (
-                              <>
-                                <Check className="size-3" strokeWidth={2} />
-                                <span>已发出</span>
-                              </>
-                            ) : msg.deliveryStatus === "sending" ? (
-                              <>
-                                <Clock className="size-3" strokeWidth={2} />
-                                <span>加密发送中</span>
-                              </>
-                            ) : msg.deliveryStatus === "failed" ? (
-                              <>
-                                <AlertCircle className="size-3" strokeWidth={2} />
-                                <span>未送达</span>
-                              </>
-                            ) : (
-                              <>
-                                <Clock className="size-3" strokeWidth={2} />
-                                <span>等待对端加入</span>
-                              </>
-                            )}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </motion.div>
-              );
-            })}
-            </div>
-          )}
-        </div>
-
-        {p2pRoom && (
-          <div className="px-5 max-compact:px-3 max-narrow:px-2.5 pb-4 max-narrow:pb-3 pt-1.5 space-y-1.5">
-            {p2pFileError && (
-              <div className="rounded-xl border border-dl-danger/30 bg-dl-danger/10 px-3 py-1.5 text-xs text-dl-danger">
-                {p2pFileError}
-              </div>
-            )}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendP2PMessage(p2pDraft);
-              }}
-              className="dl-glass-pill flex items-center gap-1.5 rounded-2xl border border-dl-border-hairline px-3 max-narrow:px-2 py-2 max-narrow:py-1.5"
-            >
-              <input
-                ref={p2pFileInputRef}
-                type="file"
-                className="hidden"
-                aria-label="选择端到端加密传输文件"
-                onChange={(e) => void handleP2PFileSelect(e)}
-              />
-              <IconButton
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="shrink-0 rounded-xl text-dl-text-secondary hover:text-dl-lane-direct"
-                disabled={Boolean(hasRoomError) || uploadingP2PFile}
-                label="发送加密文件"
-                onClick={() => p2pFileInputRef.current?.click()}
-              >
-                <Paperclip className="size-4" strokeWidth={1.85} />
-              </IconButton>
-              <EmoteStickerPopover
-                lane="p2p"
-                disabled={Boolean(hasRoomError)}
-                onInsertText={(t) => setP2PDraft(`${p2pDraft}${t}`)}
-              />
-              <input
-                value={p2pDraft}
-                onChange={(e) => setP2PDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  // A single-line input otherwise implicitly submits its form
-                  // when Safari confirms an IME candidate with Enter.
-                  if (isImeCompositionEnter(e.nativeEvent)) e.preventDefault();
-                }}
-                placeholder={
-                  p2pRoom.status === "peer_connected"
-                    ? "发送端到端加密消息…"
-                    : "输入消息（对端加入后自动送达）…"
-                }
-                aria-label="发送端到端加密消息"
-                className="min-w-0 flex-1 bg-transparent text-sm text-dl-text-primary placeholder:text-dl-text-tertiary focus:outline-none"
-              />
-              <Button
-                type="submit"
-                size="sm"
-                variant="secondary"
-                aria-label={p2pRoom.status === "peer_connected" ? "加密发送" : "暂存待发"}
-                disabled={!p2pDraft.trim() || Boolean(hasRoomError)}
-                className="shrink-0 gap-1.5 max-narrow:px-2.5 border-transparent bg-dl-lane-direct text-dl-on-direct hover:brightness-105 disabled:opacity-40"
-              >
-                <SendHorizontal className="size-3.5 shrink-0" strokeWidth={2} />
-                <span className="max-narrow:hidden">
-                  {p2pRoom.status === "peer_connected" ? "加密发送" : "暂存待发"}
-                </span>
-                <span className="hidden max-narrow:inline">
-                  {p2pRoom.status === "peer_connected" ? "发送" : "暂存"}
-                </span>
-              </Button>
-            </form>
-          </div>
-        )}
-      </section>
-    );
-  }
-
+  if (activeLane === "p2p") return null;
   if (!activeConv) {
     return (
       <section
@@ -1487,8 +1457,20 @@ export function TimelinePane() {
     );
   }
 
-  const editingMsg = editingMessageId ? messageMap.get(editingMessageId) || null : null;
-  const replyTarget = replyToId ? messageMap.get(replyToId) || null : null;
+  const replyTarget = replyToId ? messageMap.get(replyToId) : undefined;
+  const broadcastRisk = !editingMsg && unsafeMemberBroadcast(draftEntry, activeConv, currentUser?.id);
+  const cancelReplyOrEdit = () => {
+    selectedDraftRange.current = undefined;
+    if (editingMsg) {
+      cancelEdit();
+      setCursorPos(normalDraft.length);
+    } else {
+      const next = changeDraftReply(draftEntry);
+      setDraft(activeConv.id, next);
+      setCursorPos(next.text.length);
+    }
+    composerRef.current?.focus();
+  };
 
   const handleWorkspaceFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -1497,70 +1479,48 @@ export function TimelinePane() {
     await uploadWorkspaceFiles(activeConv.id, files);
   };
 
-  const insertMentionForAuthor = (authorName: string) => {
-    const clean = authorName.replace(/^@+/, "").trim();
-    if (!clean) return;
-    const needsSpace = draft.length > 0 && !/\s$/.test(draft);
-    const next = `${draft}${needsSpace ? " " : ""}@${clean} `;
-    setDraft(activeConv.id, next, replyToId);
-    setCursorPos(next.length);
+  const insertMentionForAuthor = (userId: string, label: string) => {
+    if (editingMsg) return;
+    const next = appendDraftMention(draftEntry, { userId, label });
+    setDraft(activeConv.id, next);
+    setCursorPos(next.text.length);
+    const el = composerRef.current;
     requestAnimationFrame(() => {
-      const el = composerRef.current;
-      if (el) {
-        el.focus();
-        try {
-          el.setSelectionRange(next.length, next.length);
-        } catch {
-          // Ignore selection errors in non-DOM test environments
-        }
+      if (el && el === composerRef.current && el.value === next.text) {
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(next.text.length, next.text.length);
       }
     });
   };
 
-  const applyMentionCandidate = (displayName: string) => {
+  const commitWorkspaceText = (next: string, cursor: number, chosen?: DraftMention) => {
+    setDraft(activeConv.id, editDraftText(draftEntry, next, cursor, chosen, selectedDraftRange.current));
+    selectedDraftRange.current = undefined;
+    setCursorPos(cursor);
+    setDismissedTriggerKey("");
+  };
+
+  const applyMentionCandidate = ({ id, displayName, isAll }: { id: string; displayName: string; isAll: boolean }) => {
     if (!mentionAutocomplete) return;
-    const prefix = draft.slice(0, mentionAutocomplete.atIndex);
-    const suffix = draft.slice(mentionAutocomplete.endIndex);
-    const inserted = `@${displayName} `;
-    const next = `${prefix}${inserted}${suffix.replace(/^\s+/, "")}`;
-    const nextCursor = prefix.length + inserted.length;
-    setDraft(activeConv.id, next, replyToId);
-    setCursorPos(nextCursor);
-    setMentionMenuIdx(0);
-    requestAnimationFrame(() => {
-      const el = composerRef.current;
-      if (el) {
-        el.focus();
-        try {
-          el.setSelectionRange(nextCursor, nextCursor);
-        } catch {
-          // Ignore
-        }
-      }
+    const { atIndex, endIndex } = mentionAutocomplete;
+    // Reuse one existing separator without consuming line breaks or indentation.
+    const chosen = { start: atIndex, userId: isAll ? "all" : id, label: displayName };
+    insertComposerText(composerRef.current, `@${displayName} `, (text, cursor) => commitWorkspaceText(text, cursor, chosen), {
+      start: atIndex,
+      end: draft[endIndex] === " " ? endIndex + 1 : endIndex,
     });
+    setMentionMenuIdx(0);
   };
 
   const applySlashCandidate = (command: string) => {
     const clean = command.replace(/^\/+/, "").trim();
-    if (!clean) return;
-    const next = `/${clean} `;
-    setDraft(activeConv.id, next, replyToId);
-    setCursorPos(next.length);
+    if (!clean || isComposingIme) return;
+    insertComposerText(composerRef.current, `/${clean} `, commitWorkspaceText, { start: 0, end: draft.length });
     setSlashMenuIdx(0);
-    requestAnimationFrame(() => {
-      const el = composerRef.current;
-      if (el) {
-        el.focus();
-        try {
-          el.setSelectionRange(next.length, next.length);
-        } catch {
-          // Ignore
-        }
-      }
-    });
   };
 
   const scrollToTimelineBottom = () => {
+    dismissHistoryTarget();
     programmaticScrollLockUntilRef.current = 0;
     if (scrollRef.current) {
       scrollRef.current.scrollTo?.({
@@ -1575,50 +1535,32 @@ export function TimelinePane() {
   };
 
   const submitCurrentMessage = async () => {
+    if (isComposingIme) return;
     if (editingMsg) {
-      if (!draft.trim()) return;
-      await editWorkspaceMessage(activeConv.id, editingMsg.id, draft);
-      setDraft(activeConv.id, "");
-      setCursorPos(0);
+      await saveEdit();
       return;
     }
-    if (!draft.trim() && pendingAttachments.length === 0) return;
+    if (broadcastRisk || uploadingWorkspaceFile || (!draft.trim() && pendingAttachments.length === 0)) return;
     const convId = activeConv.id;
     const text = draft;
     const reply = replyToId;
     const attachmentsToSend = pendingAttachments;
-    setReplyToId(undefined);
+    cancelTypingNotice();
+    setDraft(convId, "");
+    setHugePasteByConv((prev) => ({ ...prev, [convId]: undefined }));
     setCursorPos(0);
-    setPendingAttachmentsByConv((prev) => ({ ...prev, [convId]: [] }));
-    setWorkspaceUploadErrorByConv((prev) => ({ ...prev, [convId]: "" }));
+    clearPendingAttachments(convId);
     if (activeEntry) {
       setConsumedUnreadRevision(activeEntry.revision);
       setDismissedUnreadRevision(activeEntry.revision);
       recordSeenIncoming(activeEntry.revision, liveIncomingIds);
     }
-    await sendWorkspaceMessage(convId, text, reply, attachmentsToSend);
+    await sendWorkspaceMessage(convId, text, reply, attachmentsToSend, draftEntry?.mentions, draftEntry?.explicitMentionsOnly);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await submitCurrentMessage();
-  };
-
-  const activeForwardIds = forwardMsgIds.length > 0 ? forwardMsgIds : forwardMsgId ? [forwardMsgId] : [];
-
-  const handleForwardSubmit = async () => {
-    if (activeForwardIds.length === 0 || !forwardTargetConvId) return;
-    setForwarding(true);
-    try {
-      await forwardMessage(activeForwardIds, forwardTargetConvId);
-      setForwardMsgId(null);
-      setForwardMsgIds([]);
-      setForwardFilter("");
-      setSelectMode(false);
-      setSelectedMsgIds([]);
-    } finally {
-      setForwarding(false);
-    }
   };
 
   return (
@@ -1664,12 +1606,12 @@ export function TimelinePane() {
       )}
 
       {/* Header */}
-      <header className="dl-glass-chrome flex items-center justify-between gap-2 border-b border-dl-border-hairline px-5 max-compact:px-3.5 max-narrow:px-2.5 py-3 max-narrow:py-2.5">
-        <div className="flex items-center gap-2.5 max-narrow:gap-2 min-w-0 flex-1">
+      <header className="dl-glass-chrome flex items-center justify-between gap-2 max-compact:gap-1 border-b border-dl-border-hairline px-5 max-compact:px-1 py-3 max-compact:py-1.5">
+        <div className="flex items-center gap-2.5 max-compact:gap-1 min-w-0 flex-1">
           <IconButton
             variant="ghost"
             size="sm"
-            className="hidden max-compact:inline-flex shrink-0"
+            className="hidden max-compact:inline-flex shrink-0 max-compact:size-11"
             onClick={() => setMobileView("list")}
             label="返回对话列表"
           >
@@ -1680,7 +1622,7 @@ export function TimelinePane() {
             type="button"
             variant="ghost"
             onClick={openDetailsInspector}
-            className="h-auto min-w-0 flex-1 justify-start gap-2.5 max-narrow:gap-2 rounded-xl px-1.5 py-0.5 -mx-1.5 text-left font-normal hover:bg-dl-surface-subtle/50"
+            className="h-auto max-compact:min-h-11 min-w-0 flex-1 justify-start gap-2.5 max-narrow:gap-2 rounded-xl px-1.5 py-0.5 -mx-1.5 text-left font-normal hover:bg-dl-surface-subtle/50"
           >
             {activeConv.kind === "saved" ? (
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-dl-lane-shared/16 text-dl-lane-shared max-narrow:hidden">
@@ -1716,7 +1658,8 @@ export function TimelinePane() {
               {activeTypingText ? (
                 <p
                   data-testid="header-typing-status"
-                  className="truncate text-xs font-medium text-dl-lane-shared animate-pulse"
+                  role="status" aria-live="polite" aria-atomic="true"
+                  className="truncate text-xs font-medium text-dl-lane-shared"
                 >
                   {activeTypingText}
                 </p>
@@ -1752,7 +1695,7 @@ export function TimelinePane() {
           </Button>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 max-compact:gap-0 shrink-0">
           {(() => {
             const localTopics = messages
               .filter((m) => !m.recalledAt && (m.threadReplyCount || 0) > 0)
@@ -1806,27 +1749,27 @@ export function TimelinePane() {
                     size="sm"
                     variant="ghost"
                     aria-label="本会话话题列表"
-                    className="gap-1.5 text-xs text-dl-text-secondary hover:text-dl-text-primary max-narrow:px-2"
+                    className="gap-1.5 text-xs text-dl-text-secondary hover:text-dl-text-primary relative max-compact:size-11 max-compact:p-0"
                   >
                     <MessageSquareText className="size-4 shrink-0" strokeWidth={1.8} />
                     <span className="max-compact:hidden">话题</span>
                     {mergedTopics.length > 0 && (
-                      <span className="rounded-full bg-dl-lane-shared/14 px-1.5 py-0.2 text-[10.5px] font-semibold text-dl-lane-shared tabular-nums">
+                      <span className="rounded-full max-compact:absolute max-compact:top-0 max-compact:right-0 max-compact:bg-dl-lane-shared max-compact:text-dl-on-shared max-compact:px-1 bg-dl-lane-shared/14 px-1.5 py-0.2 text-[10.5px] font-semibold text-dl-lane-shared tabular-nums">
                         {mergedTopics.length}
                       </span>
                     )}
                   </Button>
                 </PopoverTrigger>
-                <PopoverContent align="end" side="bottom" className="w-80 p-2">
+                <PopoverContent align="end" side="bottom" className="w-80 max-w-[calc(100vw-24px)] p-2">
                   <div className="px-2 py-1.5 flex items-center justify-between border-b border-dl-border-hairline">
                     <span className="text-xs font-semibold text-dl-text-primary">
                       本会话话题讨论 ({mergedTopics.length})
                     </span>
-                    <span className="text-[11px] text-dl-text-tertiary">点击展开右侧话题栏</span>
+                    <span className="text-[11px] text-dl-text-tertiary">选择话题查看回复</span>
                   </div>
                   {mergedTopics.length === 0 ? (
                     <div className="px-3 py-6 text-center text-xs text-dl-text-tertiary">
-                      暂无活跃话题。将鼠标悬停在任意消息上点击「话题回复」即可发起串消息讨论。
+                      暂无话题。打开消息菜单，选择「话题回复」即可开始讨论。
                     </div>
                   ) : (
                     <div className="dl-scroll max-h-80 overflow-y-auto divide-y divide-dl-border-hairline/60 pt-1">
@@ -1837,6 +1780,7 @@ export function TimelinePane() {
                           variant="ghost"
                           onClick={() => {
                             setTopicsPopoverOpen(false);
+                            jumpToMessage(activeConv.id, topic.rootMessageId);
                             openThreadInspector(topic.rootMessageId);
                           }}
                           className="h-auto w-full flex-col items-stretch justify-start rounded-xl px-2.5 py-2 text-left font-normal hover:bg-dl-surface-subtle/80 space-y-1"
@@ -1867,7 +1811,7 @@ export function TimelinePane() {
           <Tooltip content="搜索本会话聊天记录 (Ctrl+F)" side="bottom">
             <IconButton
               size="sm"
-              variant="ghost"
+              variant="ghost" className="max-compact:size-11"
               aria-label="搜索本会话聊天记录"
               label="搜索本会话聊天记录"
               onClick={() => openSearchInConversation(activeConv.id)}
@@ -1881,7 +1825,7 @@ export function TimelinePane() {
               size="sm"
               variant="ghost"
               aria-label={activeConv.kind === "group" ? "群聊设置" : "会话详情"}
-              className="gap-1.5 text-xs text-dl-text-secondary hover:text-dl-text-primary max-narrow:px-2"
+              className="gap-1.5 text-xs text-dl-text-secondary hover:text-dl-text-primary relative max-compact:size-11 max-compact:p-0"
               onClick={openDetailsInspector}
             >
               {activeConv.kind === "group" ? (
@@ -1897,90 +1841,71 @@ export function TimelinePane() {
         </div>
       </header>
 
+      <SearchReturnButton />
+
       {/* Pinned Message Carousel Banner */}
-      <AnimatePresence initial={false}>
-        {currentPin && (
-          <motion.div
-            key="pinned-banner"
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.16 }}
-            className="dl-glass-elevated z-10 flex items-center justify-between gap-2 border-b border-dl-border-hairline px-5 max-compact:px-3.5 py-1.5 text-xs"
+      {currentPin && (
+        <div
+          key="pinned-banner"
+          className="dl-disclosure bg-surface z-10 flex items-center justify-between gap-2 border-b border-dl-border-hairline px-5 max-compact:px-1.5 py-1.5 max-compact:py-0.5 text-xs"
+        >
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 max-compact:min-h-11 min-w-0 flex-1 justify-start gap-2 truncate px-1.5 text-left"
+            onClick={() => {
+              jumpToMessage(activeConv.id, currentPin.id);
+              setPinIndex((i) => i + 1);
+            }}
           >
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 min-w-0 flex-1 justify-start gap-2 truncate px-1.5 text-left"
-              onClick={() => {
-                jumpToMessage(activeConv.id, currentPin.id);
-                setPinIndex((i) => i + 1);
-              }}
-            >
-              <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-dl-lane-shared">
-                <Pin className="size-3.5" strokeWidth={2} />
-                置顶
-                {pinnedMessages.length > 1
-                  ? ` ${(pinIndex % pinnedMessages.length) + 1}/${pinnedMessages.length}`
-                  : ""}
-              </span>
-              <span className="h-3 w-px shrink-0 bg-dl-border-strong" />
-              <span className="truncate text-dl-text-secondary">{currentPin.plainText}</span>
-            </Button>
-            <IconButton
-              variant="ghost"
-              size="sm"
-              className="size-7"
-              onClick={() => void togglePinMessage(activeConv.id, currentPin.id)}
-              label="取消置顶此消息"
-            >
-              <PinOff className="size-3.5" strokeWidth={1.75} />
-            </IconButton>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-dl-lane-shared">
+              <Pin className="size-3.5" strokeWidth={2} />
+              置顶
+              {pinnedMessages.length > 1
+                ? ` ${(pinIndex % pinnedMessages.length) + 1}/${pinnedMessages.length}`
+                : ""}
+            </span>
+            <span className="h-3 w-px shrink-0 bg-dl-border-strong" />
+            <span className="truncate text-dl-text-secondary">{currentPin.plainText}</span>
+          </Button>
+          <IconButton
+            variant="ghost"
+            size="sm"
+            className="size-7 max-compact:size-11"
+            onClick={() => void togglePinMessage(activeConv.id, currentPin.id)}
+            label="取消置顶此消息"
+          >
+            <PinOff className="size-3.5" strokeWidth={1.75} />
+          </IconButton>
+        </div>
+      )}
 
       {/* Message Timeline */}
-      {chatVisible && activeEntry && activeEntry.unreadCount > 0 && !highlightedMessageId &&
+      <HistoryNotice conversationId={activeConv.id} failed={activeEntry?.history === "failed"}
+        reload={() => void loadConversationMessages(activeConv.id)} />
+      {chatVisible && activeEntry && returnCount > 0 && !highlightedMessageId && activeEntry.history !== "failed" &&
+        (activeEntry.history === "loading" || returnBoundaryId || activeReturnUnread?.missingId) &&
         activeEntry.revision !== dismissedUnreadRevision && (
-        <div className="absolute left-0 right-0 top-20 z-20 flex justify-center px-4 pointer-events-none">
-          <div className="pointer-events-auto dl-glass-elevated flex min-w-0 items-center rounded-full border border-dl-border-hairline shadow-sm">
-            <Button type="button" variant="ghost" size="sm" data-testid="return-unread-banner"
-              disabled={(!returnBoundaryId && !activeEntry.firstUnreadMessageId) || activeEntry.history !== "ready"}
-              onClick={() => {
-                const timeline = scrollRef.current;
-                const target = timeline?.querySelector<HTMLElement>('[data-testid="timeline-unread-divider"]');
-                if (target && timeline) {
-                  const offset = target.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
-                  const top = Math.max(0, timeline.scrollTop + offset - 16);
-                  const near = timeline.scrollHeight - timeline.clientHeight - top <= TIMELINE_BOTTOM_DISTANCE;
-                  isNearBottomRef.current = near;
-                  setIsNearBottom(near);
-                  programmaticScrollLockUntilRef.current = Date.now() + 750;
-                  timeline.scrollTo({
-                    top,
-                    behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-                  });
-                  setDismissedUnreadRevision(activeEntry.revision);
-                  return;
-                }
-                if (activeEntry.firstUnreadMessageId) {
-                  setDismissedUnreadRevision(activeEntry.revision);
-                  void loadMessagesAround(activeConv.id, activeEntry.firstUnreadMessageId).then((found) => {
-                    if (found && activeEntry.firstUnreadMessageId) {
-                      jumpToMessage(activeConv.id, activeEntry.firstUnreadMessageId);
-                    }
-                  });
-                }
-              }}
-              className="min-h-11 min-w-0 gap-1.5 rounded-full px-4 text-xs font-medium text-dl-lane-shared tabular-nums whitespace-normal"
-              aria-label={`向上查看 ${activeEntry.unreadCount} 条新消息${returnWindowDetail ? `，${returnWindowDetail}` : ""}`}>
-              <ArrowUp className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{activeEntry.unreadCount} 条新消息{returnWindowDetail ? ` · ${returnWindowDetail}` : ""}</span>
-            </Button>
-            <IconButton variant="ghost" size="sm" label="关闭新消息提示" className="min-h-11 min-w-11 rounded-full"
-              onClick={() => setDismissedUnreadRevision(activeEntry.revision)}><X className="size-3.5" /></IconButton>
-          </div>
+        <div ref={unreadBarRef} className="flex shrink-0 items-center border-b border-dl-border-hairline bg-dl-lane-shared/8 text-dl-lane-shared">
+          <Button type="button" variant="ghost" size="sm" data-testid="return-unread-banner"
+            disabled={activeEntry.history !== "ready"}
+            onClick={() => {
+              if (activeReturnUnread?.missingId) {
+                pendingUnreadJump.current = activeReturnUnread.missingId;
+                setDismissedUnreadRevision(activeEntry.revision);
+                jumpToMessage(activeConv.id, activeReturnUnread.missingId);
+                return;
+              }
+              localUnreadJump.current = activeEntry.revision;
+              setDismissedUnreadRevision(activeEntry.revision);
+            }}
+            className="h-auto min-h-11 min-w-0 flex-1 gap-1.5 rounded-none py-1.5 pl-11 pr-1 text-[13px] font-semibold text-dl-lane-shared tabular-nums whitespace-normal"
+            aria-label={`向上查看 ${returnCount} 条新消息${returnWindowDetail ? `，${returnWindowDetail}` : ""}`}>
+            <ArrowUp className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{returnCount} 条新消息{returnWindowDetail ? ` · ${returnWindowDetail}` : ""}</span>
+          </Button>
+          <IconButton variant="ghost" size="sm" label="关闭新消息提示" className="min-h-11 min-w-11 rounded-full"
+            onClick={() => dismissUnreadBar(activeEntry.revision)}><X className="size-4" /></IconButton>
         </div>
       )}
       <div
@@ -1995,28 +1920,27 @@ export function TimelinePane() {
             if (near && canReadTimeline) recordSeenIncoming(activeEntry?.revision, liveIncomingIds);
           }
           if (
-            el.scrollTop < 120 &&
+            el.scrollTop < 120 && !highlightedMessageId &&
             hasMoreBeforeByConv[activeConv.id] !== false &&
             !loadingOlderByConv[activeConv.id] &&
             messages.length >= 20
           ) {
-            const prevHeight = el.scrollHeight;
-            const prevTop = el.scrollTop;
+            const anchor = el.querySelector<HTMLElement>("[data-message-id]");
+            const top = anchor?.offsetTop ?? 0;
             void loadOlderMessages(activeConv.id).then((added) => {
-              if (added > 0 && scrollRef.current) {
-                const delta = scrollRef.current.scrollHeight - prevHeight;
-                if (delta > 0) {
-                  scrollRef.current.scrollTop = prevTop + delta;
+              if (added > 0 && anchor) requestAnimationFrame(() => {
+                if (scrollRef.current === el && el.contains(anchor) && !isNearBottomRef.current) {
+                  el.scrollTop += anchor.offsetTop - top;
                 }
-              }
+              });
             });
           }
         }}
-        className="dl-scroll flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-5 max-compact:px-3 py-4"
+        className="dl-scroll flex-1 overflow-y-auto overflow-x-hidden min-w-0 px-5 max-compact:px-2 py-4"
       >
         {messages.length === 0 ? (
           <div className="flex h-full items-center justify-center text-xs text-dl-text-tertiary">
-            还没有消息，发一句打个招呼吧。
+            {activeEntry?.history === "loading" ? "正在同步近期消息…" : activeEntry?.history === "failed" ? null : "还没有消息，发一句打个招呼吧。"}
           </div>
         ) : (
           <div ref={timelineContentRef} className="min-w-0">
@@ -2029,19 +1953,22 @@ export function TimelinePane() {
               !prevMsg || !isSameLocalCalendarDay(prevMsg.createdAt, msg.createdAt);
             const dateDividerLabel = showDateDivider ? formatDateDividerLabel(msg.createdAt) : "";
             const startsUnread = msg.id === unreadBoundaryId;
-            const groupedWithPrev = !startsUnread && isGroupedPair(prevMsg, msg);
-            const groupedWithNext = nextMsg?.id !== unreadBoundaryId && isGroupedPair(msg, nextMsg);
+            const gap = gaps.get(msg.id);
+            const gapControl = gap && <HistoryGap key={gap} conversationId={activeConv.id} after={gap} />;
+            const groupedWithPrev = continuations.has(msg.id);
+            const groupedWithNext = !!nextMsg && continuations.has(nextMsg.id);
 
             if (msg.recalledAt) {
               const recalledDraft = isOwn ? recalledDrafts[msg.id] : undefined;
               return (
                 <React.Fragment key={msg.id}>
+                  {gapControl}
                   {dateDividerLabel && (
                     <div
                       data-testid="timeline-date-divider"
                       className="my-3 flex justify-center select-none"
                     >
-                      <span className="dl-glass-pill rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
+                      <span className="bg-surface rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
                         {dateDividerLabel}
                       </span>
                     </div>
@@ -2055,15 +1982,25 @@ export function TimelinePane() {
                       <span>
                         {isOwn ? "你撤回了一条消息" : `${msg.senderName} 撤回了一条消息`}
                       </span>
-                      {recalledDraft && (
+                      {recalledDraft && !editingMsg && (
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
                           className="h-5 rounded-full px-1.5 py-0 text-[11px] font-semibold text-dl-lane-shared hover:bg-dl-lane-shared/12"
                           onClick={() => {
-                            setReplyToId(recalledDraft.replyToId);
-                            setDraft(activeConv.id, recalledDraft.text, recalledDraft.replyToId);
+                            if (normalDraft || replyToId || pendingAttachments.length || uploadingWorkspaceFile) {
+                              useEmoteStore.getState().showToast("请先处理输入框中的草稿");
+                              composerRef.current?.focus();
+                              return;
+                            }
+                            setDraft(activeConv.id, {
+                              text: recalledDraft.text,
+                              replyToMessageId: recalledDraft.replyToId,
+                              mentions: recalledDraft.mentions,
+                              explicitMentionsOnly: true,
+                            });
+                            selectedDraftRange.current = undefined;
                             setCursorPos(recalledDraft.text.length);
                             composerRef.current?.focus();
                           }}
@@ -2080,12 +2017,13 @@ export function TimelinePane() {
             if (msg.kind === "system") {
               return (
                 <React.Fragment key={msg.id}>
+                  {gapControl}
                   {dateDividerLabel && (
                     <div
                       data-testid="timeline-date-divider"
                       className="my-3 flex justify-center select-none"
                     >
-                      <span className="dl-glass-pill rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
+                      <span className="bg-surface rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
                         {dateDividerLabel}
                       </span>
                     </div>
@@ -2104,13 +2042,9 @@ export function TimelinePane() {
 
             const repliedMsg = msg.replyToId ? messageMap.get(msg.replyToId) : undefined;
             const isPinned = activeConv.pinnedMessageIds.includes(msg.id);
-            const favoritableSource = extractFavoritableSource(msg);
-            const isEditableTextMsg =
-              isOwn &&
-              !msg.card &&
-              !msg.blocks?.some(
-                (b) => b.type === "emoji" || b.type === "emote_collection"
-              );
+            const isDelivered = msg.status !== "failed" && msg.status !== "sending";
+            const favoritableSource = isDelivered ? extractFavoritableSource(msg) : null;
+            const isEditableTextMsg = isDelivered && isOwn && !editingMsg && canEditMessageBody(msg);
             const senderMember = members[msg.senderId];
             const senderAvatarSrc = senderMember?.avatarUrl || msg.senderAvatarUrl;
             const senderAvatarKind =
@@ -2133,19 +2067,12 @@ export function TimelinePane() {
             };
 
             const triggerStartReply = () => {
-              setReplyToId(msg.id);
-              const shouldAutoMention =
-                Boolean(useEmoteStore.getState().settings.replyAutoMention) &&
-                activeConv.kind === "group" &&
-                !isOwn;
-              if (shouldAutoMention) {
-                const cleanAuthor = msg.senderName.replace(/^@+/, "").trim();
-                if (cleanAuthor && !draft.includes(`@${cleanAuthor}`)) {
-                  const next = draft ? `@${cleanAuthor} ${draft}` : `@${cleanAuthor} `;
-                  setDraft(activeConv.id, next, msg.id);
-                  setCursorPos(next.length);
-                }
-              }
+              if (editingMsg || !isDelivered) return;
+              const recipient = useEmoteStore.getState().settings.replyAutoMention && !isOwn
+                ? { userId: msg.senderId, label: msg.senderName } : undefined;
+              const next = changeDraftReply(draftEntry, msg.id, recipient, activeConv, members, currentUser?.id);
+              setDraft(activeConv.id, next);
+              setCursorPos(next.text.length);
               composerRef.current?.focus();
             };
 
@@ -2166,100 +2093,110 @@ export function TimelinePane() {
             };
 
             const msgOverride = messageOverrides[msg.id];
-            const isJumboForCollapse = isJumboStickerMessage(msg);
-            const hasVisibleTextForCollapse =
+            const isJumboSticker = isJumboStickerMessage(msg);
+            const hasVisibleText =
               Boolean(msg.blocks && msg.blocks.length > 0) ||
               Boolean(
                 msg.plainText &&
                   (!msg.attachments?.length ||
                     !/^(?:\[文件\]\s*)+$/.test(msg.plainText.trim()))
               );
-            const allInlineImagesForCollapse =
+            const allInlineImages =
               Boolean(msg.attachments?.length) &&
               msg.attachments!.every(
-                (att) => safeInlineImageMime(att.mimeType) && Boolean(att.url)
+                (att) => canPreviewWorkspaceImage(att.mimeType, att.url)
               );
-            const isImageOnlyForCollapse =
-              !hasVisibleTextForCollapse && !msg.replyToId && allInlineImagesForCollapse;
+            const isImageOnlyMsg =
+              !hasVisibleText && !msg.replyToId && allInlineImages;
             const isLongForCollapse =
-              !isJumboForCollapse &&
+              !isJumboSticker &&
               !isEmotePackShareOnlyMessage(msg) &&
               analyzeLongMessage(msg.plainText || "").isLong;
 
             const isCurrentlyCollapsed =
               msgOverride === "collapsed" ||
               (msgOverride !== "expanded" &&
-                ((isJumboForCollapse && collapseStickersByDefault) ||
-                  (isImageOnlyForCollapse && collapseImagesByDefault) ||
+                ((isJumboSticker && collapseStickersByDefault) ||
+                  (isImageOnlyMsg && collapseImagesByDefault) ||
                   (isLongForCollapse && collapseLongMessagesByDefault)));
 
             const triggerStartEdit = () => {
-              setEditingMessageId(msg.id);
-              setDraft(activeConv.id, msg.plainText);
-              setCursorPos(msg.plainText.length);
+              selectedDraftRange.current = undefined;
+              setCursorPos(startEdit(msg) ?? null);
               composerRef.current?.focus();
             };
 
-            const triggerOpenForward = () => {
-              setForwardMsgId(msg.id);
-              setForwardTargetConvId(conversationOrder[0] || "");
-            };
+            const canForward = canForwardMessage(msg);
+            const triggerOpenForward = () => startSelection(msg, false);
 
             const receiptStatus = msg.status || "sent";
+            const mediaReceipt = isOwn && !msg.card && isImageOnlyMsg && !isCurrentlyCollapsed;
 
             return (
               <React.Fragment key={msg.id}>
+                {gapControl}
                 {dateDividerLabel && (
                   <div
                     data-testid="timeline-date-divider"
                     className="my-3 flex justify-center select-none"
                   >
-                    <span className="dl-glass-pill rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
+                    <span className="bg-surface rounded-full border border-dl-border-hairline px-3 py-0.5 text-[11px] font-medium text-dl-text-tertiary">
                       {dateDividerLabel}
                     </span>
                   </div>
                 )}
 
                 {startsUnread && (
-                  <div role="separator" data-testid="timeline-unread-divider"
+                  <div ref={unreadDividerRef} role="separator" data-testid="timeline-unread-divider"
                     aria-label={unreadBoundaryLabel}
+                    aria-description={unreadBoundaryCount ? `${activeReturnUnread?.exact ? "" : "当前可回看 "}${unreadBoundaryCount} 条新消息` : undefined}
                     className="my-3 flex items-center gap-2 text-xs font-medium text-dl-lane-shared">
                     <span className="h-px flex-1 bg-dl-lane-shared/25" aria-hidden="true" />
-                    <span>{unreadBoundaryLabel}</span>
+                    <span>{unreadBoundaryLabel}{unreadBoundaryCount ? ` · ${unreadBoundaryCount} 条` : ""}</span>
                     <span className="h-px flex-1 bg-dl-lane-shared/25" aria-hidden="true" />
                   </div>
                 )}
 
                 <div
                   data-message-id={msg.id}
-                  onClick={
-                    selectMode && !msg.recalledAt
-                      ? () =>
-                          setSelectedMsgIds((prev) =>
-                            prev.includes(msg.id)
-                              ? prev.filter((id) => id !== msg.id)
-                              : [...prev, msg.id]
-                          )
-                      : undefined
-                  }
+                  aria-current={isHighlighted ? "location" : undefined}
                   className={cn(
-                    "group relative flex min-w-0 flex-col rounded-2xl px-1.5 py-0.5 transition-colors",
+                    "relative flex min-w-0 flex-col rounded-2xl px-1.5 max-compact:px-1 py-0.5 transition-colors",
+                    selectMode ? "min-h-11 pl-9 max-compact:pl-9" : "group",
                     idx === 0 && !dateDividerLabel ? "mt-0" : groupedWithPrev ? "mt-0.5" : "mt-4",
                     isOwn ? "items-end" : "items-start",
-                    selectMode && !msg.recalledAt && "cursor-pointer",
+                    selectMode && canForward && "cursor-pointer",
                     selectMode && selectedMsgIds.includes(msg.id) && "bg-dl-lane-shared/10 ring-1 ring-dl-lane-shared/35",
-                    isHighlighted && "bg-dl-lane-shared/14 ring-1 ring-dl-lane-shared/40 py-1.5"
                   )}
                 >
+                  {selectMode && canForward && (
+                    <Button
+                      variant="ghost"
+                      aria-label={`选择消息，${msg.senderName}，${new Date(msg.createdAt).toLocaleTimeString()}`}
+                      aria-pressed={selectedMsgIds.includes(msg.id)}
+                      className="absolute inset-0 z-10 h-full w-full rounded-2xl p-0 hover:bg-dl-lane-shared/5 active:scale-100"
+                      onClick={() => toggleSelected(msg.id)}
+                    >
+                      <span aria-hidden="true" className={cn(
+                        "absolute left-2 top-1/2 flex size-5 -translate-y-1/2 items-center justify-center rounded-full border-2",
+                        selectedMsgIds.includes(msg.id)
+                          ? "border-dl-lane-shared bg-dl-lane-shared text-dl-on-shared"
+                          : "border-dl-text-tertiary"
+                      )}>
+                        {selectedMsgIds.includes(msg.id) && <Check className="size-3" strokeWidth={3} />}
+                      </span>
+                    </Button>
+                  )}
+                  <div className="contents" inert={selectMode}>
                   {(() => {
-                    const timeStr = new Date(msg.createdAt).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    });
+                    const createdAt = Date.parse(msg.createdAt);
+                    const timeStr = Number.isFinite(createdAt) ? messageClock.format(createdAt) : "";
                     const renderReceiptBadge = (lightOnMedia = false) =>
                       isOwn ? (
                         <span
                           data-receipt-status={receiptStatus}
+                          role="img"
+                          aria-label={{ sending: "发送中", failed: "发送失败", read: "已读", sent: "已发送" }[receiptStatus]}
                           className={cn(
                             "inline-flex shrink-0 items-center",
                             lightOnMedia ? "text-white" : "text-dl-text-tertiary"
@@ -2291,26 +2228,12 @@ export function TimelinePane() {
 
                     return (
                       <>
-                        {isOwn && !groupedWithPrev && (
-                          <div className="pointer-events-none mb-0.5 pr-1 text-[10.5px] tabular-nums text-dl-text-tertiary opacity-0 transition-opacity duration-150 select-none group-hover:opacity-100">
-                            {timeStr}
-                          </div>
-                        )}
                         <div
                           className={cn(
-                            "flex min-w-0 items-end gap-2 max-w-[min(74%,680px)] max-compact:max-w-[88%]",
+                            "flex min-w-0 items-end gap-2 max-w-[min(74%,680px)] max-compact:max-w-full max-compact:gap-1",
                             isOwn && "flex-row-reverse"
                           )}
                         >
-                          {selectMode && !msg.recalledAt && (
-                            <div className="shrink-0 self-center pr-1 text-dl-lane-shared">
-                              {selectedMsgIds.includes(msg.id) ? (
-                                <CheckSquare className="size-4" strokeWidth={2} />
-                              ) : (
-                                <Square className="size-4 text-dl-text-tertiary" strokeWidth={1.8} />
-                              )}
-                            </div>
-                          )}
                           {!isOwn &&
                             (!groupedWithPrev ? (
                               <div className="w-8 shrink-0 self-start pt-0.5 flex justify-center">
@@ -2319,7 +2242,7 @@ export function TimelinePane() {
                                     type="button"
                                     variant="ghost"
                                     aria-label={`查看 ${msg.senderName} 名片`}
-                                    className="h-auto w-auto rounded-full p-0 hover:bg-transparent hover:opacity-90"
+                                    className="h-auto w-auto max-compact:size-11 max-compact:shrink-0 max-compact:-mx-1.5 rounded-full p-0 hover:bg-transparent hover:opacity-90"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       openProfileModal(msg.senderId);
@@ -2345,10 +2268,12 @@ export function TimelinePane() {
                               </div>
                             ) : (
                               <div
-                                aria-hidden="true"
-                                className="flex w-8 shrink-0 items-center justify-end pr-0.5 self-center text-[10.5px] tabular-nums text-dl-text-tertiary select-none opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+                                className="flex w-8 shrink-0 items-center justify-center self-center text-[11px] tabular-nums text-dl-text-tertiary select-none"
                               >
-                                {timeStr}
+                                <time dateTime={msg.createdAt} className={cn(
+                                  continuations.get(msg.id) === "same-minute" && !isHighlighted && !selectMode &&
+                                    "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                                )}>{timeStr}</time>
                               </div>
                             ))}
 
@@ -2361,31 +2286,40 @@ export function TimelinePane() {
                                 )}
                               >
                                 {!isOwn && !groupedWithPrev && (
-                                  <div className="mb-0.5 flex max-w-full items-center gap-1.5 px-0.5">
-                                    <Button
+                                  <div className="mb-0.5 flex min-w-0 max-w-full items-center gap-1 max-compact:-mt-1.5 px-0.5">
+                                    {editingMsg ? (
+                                      <span className="flex h-5 min-w-0 max-w-[240px] items-center px-1 text-[13px] font-semibold text-dl-text-secondary max-compact:h-11">
+                                        <span className="truncate">{msg.senderName}</span>
+                                      </span>
+                                    ) : <Button
                                       type="button"
                                       variant="ghost"
                                       size="sm"
                                       data-testid="sender-mention-trigger"
                                       aria-label={`提及 ${msg.senderName}`}
-                                      onClick={() => insertMentionForAuthor(msg.senderName)}
-                                      className="group/author h-5 max-w-[240px] gap-0.5 rounded-md px-1 py-0 text-[11.5px] font-semibold text-dl-text-secondary hover:bg-dl-lane-shared/10 hover:text-dl-lane-shared"
+                                      onClick={() => insertMentionForAuthor(msg.senderId, msg.senderName)}
+                                      className="group/author relative h-5 max-compact:h-11 max-compact:min-w-11 min-w-0 max-w-[240px] gap-1 rounded-md px-1 py-0 text-[13px] font-semibold text-dl-text-secondary hover:bg-dl-lane-shared/10 hover:text-dl-lane-shared"
                                     >
-                                      <span className="inline-block max-w-0 overflow-hidden opacity-0 transition-all duration-150 group-hover/author:max-w-[12px] group-hover/author:opacity-100">
-                                        @
-                                      </span>
                                       <span className="truncate">{msg.senderName}</span>
-                                    </Button>
-                                    <span className="shrink-0 text-[11px] tabular-nums text-dl-text-tertiary select-none opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                                      <AtSign aria-hidden="true" className="size-3 max-compact:size-3.5 max-compact:opacity-100 opacity-0 transition-opacity group-hover/author:opacity-100 group-focus-visible/author:opacity-100" />
+                                    </Button>}
+                                    <time dateTime={msg.createdAt} className="shrink-0 text-[11px] tabular-nums text-dl-text-tertiary select-none">
                                       {timeStr}
-                                    </span>
+                                    </time>
                                   </div>
+                                )}
+
+                                {msg.forwarded && !msg.recalledAt && (
+                                  <span className="mb-1 inline-flex items-center gap-1 px-0.5 text-xs text-dl-text-tertiary select-none">
+                                    <Forward aria-hidden="true" className="size-3.5" />转发消息
+                                  </span>
                                 )}
 
                                 <div
                                   className={cn(
                                     "flex min-w-0 max-w-full items-end gap-1.5",
-                                    msg.cardReferences?.length ? "flex-col" : isOwn && "flex-row-reverse"
+                                    isHighlighted && "[&>:first-child]:outline-2 [&>:first-child]:outline-offset-2 [&>:first-child]:outline-dl-lane-shared",
+                                    (msg.cardReferences?.length || isOwn) && "flex-col gap-1"
                                   )}
                                 >
                                   {Boolean(msg.cardReferences?.length) && (
@@ -2399,7 +2333,6 @@ export function TimelinePane() {
                                     </div>
                                   ) : (
                                     (() => {
-                                      const isJumboSticker = isJumboStickerMessage(msg);
                                       const isPackShareOnly = isEmotePackShareOnlyMessage(msg);
 
                                       if (isJumboSticker || isPackShareOnly) {
@@ -2415,20 +2348,6 @@ export function TimelinePane() {
                                         );
                                       }
 
-                                      const hasVisibleText =
-                                        Boolean(msg.blocks && msg.blocks.length > 0) ||
-                                        Boolean(
-                                          msg.plainText &&
-                                            (!msg.attachments?.length ||
-                                              !/^(?:\[文件\]\s*)+$/.test(msg.plainText.trim()))
-                                        );
-                                      const allInlineImages =
-                                        Boolean(msg.attachments?.length) &&
-                                        msg.attachments!.every(
-                                          (att) => safeInlineImageMime(att.mimeType) && Boolean(att.url)
-                                        );
-                                      const isImageOnlyMsg =
-                                        !hasVisibleText && !msg.replyToId && allInlineImages;
                                       const isImagesCollapsed =
                                         collapseImagesByDefault && msgOverride !== "expanded";
 
@@ -2440,7 +2359,7 @@ export function TimelinePane() {
                                             variant="ghost"
                                             data-testid="collapsed-message-pill"
                                             onClick={() => setMessageOverride(msg.id, "expanded")}
-                                            className="dl-glass-pill h-7 gap-1.5 rounded-full border border-dl-border-hairline px-3 text-xs font-medium text-dl-text-secondary hover:text-dl-text-primary"
+                                            className="bg-surface h-7 gap-1.5 rounded-full border border-dl-border-hairline px-3 text-xs font-medium text-dl-text-secondary hover:text-dl-text-primary"
                                           >
                                             <Eye
                                               className="size-3.5 text-dl-lane-shared"
@@ -2460,7 +2379,7 @@ export function TimelinePane() {
                                               variant="ghost"
                                               data-testid="collapsed-image-pill"
                                               onClick={() => setMessageOverride(msg.id, "expanded")}
-                                              className="dl-glass-pill h-7 gap-1.5 rounded-full border border-dl-border-hairline px-3 text-xs font-medium text-dl-text-secondary hover:text-dl-text-primary"
+                                              className="bg-surface h-7 gap-1.5 rounded-full border border-dl-border-hairline px-3 text-xs font-medium text-dl-text-secondary hover:text-dl-text-primary"
                                             >
                                               <ImageIcon
                                                 className="size-3.5 text-dl-lane-shared"
@@ -2493,6 +2412,7 @@ export function TimelinePane() {
                                                     type="button"
                                                     variant="ghost"
                                                     className="h-auto w-full overflow-hidden rounded-2xl p-0"
+                                                    disabled={!isDelivered}
                                                     aria-label={`预览图片 ${att.fileName}`}
                                                     onClick={() =>
                                                       openLightbox(
@@ -2500,6 +2420,7 @@ export function TimelinePane() {
                                                           ...a,
                                                           conversationId: activeConv.id,
                                                           sourceMessageId: msg.id,
+                                                          threadRootId: msg.threadRootId,
                                                         })),
                                                         attIdx
                                                       )
@@ -2511,10 +2432,10 @@ export function TimelinePane() {
                                                       className="max-h-72 max-w-full rounded-2xl object-contain"
                                                     />
                                                   </Button>
-                                                  {isLastImage && (
-                                                    <div className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full bg-black/55 backdrop-blur-md px-2 py-0.5 text-[10px] font-medium tabular-nums text-white shadow-xs select-none opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                                                      {msg.editedAt && <span>(已编辑)</span>}
-                                                      <span>{timeStr}</span>
+                                                  {isLastImage && mediaReceipt && (
+                                                    <div className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-md px-2 py-0.5 text-[11px] font-medium tabular-nums text-white shadow-xs select-none">
+                                                      {(msg.editedAt || msg.editedLocally) && <span>已编辑</span>}
+                                                      <time dateTime={msg.createdAt}>{timeStr}</time>
                                                       {renderReceiptBadge(true)}
                                                     </div>
                                                   )}
@@ -2528,7 +2449,7 @@ export function TimelinePane() {
                                       return (
                                         <div
                                           className={cn(
-                                            "max-w-full min-w-0 overflow-hidden rounded-[18px] px-3.5 py-2 text-[14px] leading-[1.52] shadow-2xs transition-colors [overflow-wrap:anywhere] break-words",
+                                            "max-w-full min-w-0 overflow-hidden rounded-[18px] px-3.5 py-2 text-[15px] leading-[1.55] shadow-2xs transition-colors [overflow-wrap:anywhere] break-words",
                                             isOwn
                                               ? cn(
                                                   "bg-dl-lane-shared text-dl-on-shared",
@@ -2536,75 +2457,50 @@ export function TimelinePane() {
                                                   !groupedWithNext && "rounded-br-[6px]"
                                                 )
                                               : cn(
-                                                  "dl-glass-elevated border border-dl-border-hairline text-dl-text-primary",
+                                                  "bg-surface border border-dl-border-hairline text-dl-text-primary",
                                                   groupedWithPrev && "rounded-tl-[6px]",
                                                   !groupedWithNext && "rounded-bl-[6px]"
                                                 )
                                           )}
                                         >
                                           {msg.replyToId && (
-                                            <div
-                                              role="button"
-                                              tabIndex={0}
+                                            <Button
+                                              variant="ghost"
+                                              type="button"
                                               onClick={() => jumpToMessage(activeConv.id, msg.replyToId!)}
-                                              onKeyDown={(ev) => {
-                                                if (ev.key === "Enter" || ev.key === " ") {
-                                                  ev.preventDefault();
-                                                  jumpToMessage(activeConv.id, msg.replyToId!);
-                                                }
-                                              }}
-                                              className={cn(
-                                                "group/quote mb-1.5 -mx-1 flex w-full max-w-full min-w-0 items-stretch gap-2 overflow-hidden rounded-md px-1 py-0.5 text-left cursor-pointer select-none transition-colors",
-                                                isOwn
-                                                  ? "hover:bg-white/[0.10]"
-                                                  : "hover:bg-dl-text-primary/[0.04]"
-                                              )}
+                                              className="group/quote h-auto border-0 font-normal whitespace-normal text-inherit max-compact:min-h-11 mb-1.5 -mx-1 flex w-full max-w-full min-w-0 items-stretch gap-2 overflow-hidden rounded-md px-1 py-0.5 text-left cursor-pointer select-none transition-colors hover:bg-dl-text-primary/[0.06] focus-visible:outline-2 focus-visible:outline-current"
                                             >
-                                              <span
-                                                aria-hidden="true"
-                                                className={cn(
-                                                  "my-[2.5px] w-[2px] shrink-0 rounded-full transition-colors",
-                                                  isOwn
-                                                    ? "bg-white/40 group-hover/quote:bg-white/75"
-                                                    : "bg-dl-text-tertiary/40 group-hover/quote:bg-dl-lane-shared/75"
-                                                )}
-                                              />
-                                              <span
-                                                className={cn(
-                                                  "min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.45] [overflow-wrap:anywhere] break-all",
-                                                  isOwn ? "text-white/78" : "text-dl-text-tertiary"
-                                                )}
-                                              >
-                                                <span
-                                                  className={cn(
-                                                    "font-medium",
-                                                    isOwn ? "text-white/90" : "text-dl-text-secondary"
-                                                  )}
-                                                >
-                                                  {repliedMsg
-                                                    ? `回复 ${repliedMsg.senderName}：`
-                                                    : "引用消息："}
+                                              <span aria-hidden="true" className={cn(
+                                                "my-0.5 w-0.5 shrink-0 rounded-full transition-colors",
+                                                isOwn ? "bg-current/60 group-hover/quote:bg-current" : "bg-dl-lane-shared/65 group-hover/quote:bg-dl-lane-shared"
+                                              )} />
+                                              <span className={cn(
+                                                "min-w-0 flex-1 self-center text-[13px] leading-[1.45] [overflow-wrap:anywhere]",
+                                                !isOwn && "text-dl-text-secondary"
+                                              )}>
+                                                <span className={cn("mb-0.5 block truncate text-xs font-semibold", !isOwn && "text-dl-text-primary")}>
+                                                  {repliedMsg ? `回复 ${repliedMsg.senderName}` : "引用消息"}
                                                 </span>
-                                                <span>
+                                                <span className="line-clamp-2 text-balance">
                                                   {repliedMsg
                                                     ? repliedMsg.plainText || "[媒体消息]"
-                                                    : `消息 #${msg.replyToId.slice(-6)}`}
+                                                    : "原消息已不在当前窗口"}
                                                 </span>
                                               </span>
-                                            </div>
+                                            </Button>
                                           )}
 
                                           {hasVisibleText && (
                                             <div className="min-w-0 max-w-full">
                                               <MessageRichContent msg={msg} />
-                                              {msg.editedAt && (
+                                              {!isOwn && msg.editedAt && (
                                                 <span
                                                   className={cn(
-                                                    "mt-0.5 inline-block text-[10.5px] select-none",
-                                                    isOwn ? "opacity-70" : "text-dl-text-tertiary"
+                                                    "mt-0.5 inline-block text-xs select-none",
+                                                    !isOwn && "text-dl-text-tertiary"
                                                   )}
                                                 >
-                                                  (已编辑)
+                                                  已编辑
                                                 </span>
                                               )}
                                             </div>
@@ -2620,7 +2516,7 @@ export function TimelinePane() {
                                               {msg.attachments.map((att, attIdx) => {
                                                 const dlHref = att.downloadUrl || att.url;
                                                 const isSafeImg =
-                                                  safeInlineImageMime(att.mimeType) && Boolean(att.url);
+                                                  canPreviewWorkspaceImage(att.mimeType, att.url);
                                                 return (
                                                   <div key={att.id} className="min-w-0 max-w-full">
                                                     {isSafeImg ? (
@@ -2633,7 +2529,7 @@ export function TimelinePane() {
                                                           onClick={() =>
                                                             setMessageOverride(msg.id, "expanded")
                                                           }
-                                                          className="dl-glass-pill h-7 gap-1.5 rounded-full border border-current/20 px-3 text-xs font-medium"
+                                                          className="bg-surface h-7 gap-1.5 rounded-full border border-current/20 px-3 text-xs font-medium"
                                                         >
                                                           <ImageIcon
                                                             className="size-3.5"
@@ -2646,6 +2542,7 @@ export function TimelinePane() {
                                                           type="button"
                                                           variant="ghost"
                                                           className="h-auto w-full overflow-hidden rounded-xl p-0"
+                                                          disabled={!isDelivered}
                                                           aria-label={`预览图片 ${att.fileName}`}
                                                           onClick={() =>
                                                             openLightbox(
@@ -2653,6 +2550,7 @@ export function TimelinePane() {
                                                                 ...a,
                                                                 conversationId: activeConv.id,
                                                                 sourceMessageId: msg.id,
+                                                                threadRootId: msg.threadRootId,
                                                               })),
                                                               attIdx
                                                             )
@@ -2668,9 +2566,9 @@ export function TimelinePane() {
                                                     ) : (
                                                       <div
                                                         className={cn(
-                                                          "flex max-w-full min-w-0 items-center justify-between gap-1.5 rounded-xl border px-2 py-1 text-xs",
+                                                          "flex max-w-full min-w-0 items-center justify-between gap-1.5 max-compact:gap-0 max-compact:px-1 rounded-xl border px-2 py-1 text-xs",
                                                           isOwn
-                                                            ? "border-current/25 bg-black/10 text-dl-on-shared"
+                                                            ? "border-current/20 bg-dl-text-primary/[0.08] text-dl-on-shared"
                                                             : "border-dl-border-hairline bg-dl-surface-subtle/60 text-dl-text-primary"
                                                         )}
                                                       >
@@ -2678,16 +2576,18 @@ export function TimelinePane() {
                                                           type="button"
                                                           variant="ghost"
                                                           size="sm"
+                                                          disabled={!isDelivered}
                                                           aria-label={`查看附件 ${att.fileName}`}
                                                           className={cn(
-                                                            "h-auto min-w-0 flex-1 justify-start gap-2 px-1 py-0.5 text-left text-xs",
-                                                            isOwn && "text-dl-on-shared hover:bg-black/10"
+                                                            "h-auto max-compact:min-h-11 max-compact:gap-1.5 min-w-0 flex-1 justify-start gap-2 px-1 py-0.5 text-left text-[13px]",
+                                                            isOwn && "text-dl-on-shared hover:bg-dl-text-primary/[0.08] hover:text-dl-on-shared"
                                                           )}
                                                           onClick={() =>
                                                             openFileInspector({
                                                               ...att,
                                                               conversationId: activeConv.id,
                                                               sourceMessageId: msg.id,
+                                                              threadRootId: msg.threadRootId,
                                                             })
                                                           }
                                                         >
@@ -2696,11 +2596,11 @@ export function TimelinePane() {
                                                             strokeWidth={1.8}
                                                           />
                                                           <div className="min-w-0 flex-1">
-                                                            <div className="truncate font-medium">
+                                                            <div className="line-clamp-2 whitespace-normal font-medium [overflow-wrap:anywhere]">
                                                               {att.fileName}
                                                             </div>
-                                                            <div className="text-[10px] opacity-75">
-                                                              {formatBytes(att.byteSize)}
+                                                            <div className="text-xs font-normal tabular-nums">
+                                                              {formatAttachmentSize(att.byteSize)}
                                                             </div>
                                                           </div>
                                                         </Button>
@@ -2710,8 +2610,8 @@ export function TimelinePane() {
                                                             size="sm"
                                                             variant="ghost"
                                                             className={cn(
-                                                              "size-7 shrink-0 rounded-lg",
-                                                              isOwn && "text-dl-on-shared hover:bg-black/15"
+                                                              "size-7 max-compact:size-11 shrink-0 rounded-lg",
+                                                              isOwn && "text-dl-on-shared hover:bg-dl-text-primary/[0.12] hover:text-dl-on-shared"
                                                             )}
                                                             label={`下载 ${att.fileName}`}
                                                             onClick={() =>
@@ -2736,23 +2636,11 @@ export function TimelinePane() {
                                     })()
                                   )}
 
-                                  {isOwn && (
-                                    <div className="mb-0.5 flex shrink-0 items-center gap-1 self-end select-none">
-                                      {groupedWithPrev && (
-                                        <span className="text-[10.5px] tabular-nums text-dl-text-tertiary opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                                          {timeStr}
-                                        </span>
-                                      )}
-                                      {!(
-                                        !msg.card &&
-                                        !msg.replyToId &&
-                                        Boolean(msg.attachments?.length) &&
-                                        msg.attachments!.every(
-                                          (att) => safeInlineImageMime(att.mimeType) && Boolean(att.url)
-                                        ) &&
-                                        !msg.blocks?.length &&
-                                        (!msg.plainText || /^(?:\[文件\]\s*)+$/.test(msg.plainText.trim()))
-                                      ) && renderReceiptBadge(false)}
+                                  {isOwn && !mediaReceipt && (
+                                    <div className="mr-0.5 flex shrink-0 items-center gap-1 self-end text-dl-text-tertiary select-none">
+                                        {(msg.editedAt || msg.editedLocally) && <span className="mr-1 text-xs">已编辑</span>}
+                                      <time dateTime={msg.createdAt} className="text-[11px] tabular-nums">{timeStr}</time>
+                                      {renderReceiptBadge()}
                                     </div>
                                   )}
                                 </div>
@@ -2764,7 +2652,7 @@ export function TimelinePane() {
                               size="sm"
                               variant="ghost"
                               onClick={() => openThreadInspector(msg.threadRootId!)}
-                              className="mt-1 h-6 inline-flex items-center gap-1 rounded-full bg-dl-lane-shared/10 px-2.5 py-0.5 text-[11px] font-medium text-dl-lane-shared hover:bg-dl-lane-shared/18"
+                              className="mt-1 h-6 max-compact:min-h-11 inline-flex items-center gap-1 rounded-full bg-dl-lane-shared/10 px-2.5 py-0.5 text-[11px] font-medium text-dl-lane-shared hover:bg-dl-lane-shared/18"
                             >
                               <MessageSquareText className="size-3 shrink-0" strokeWidth={2} />
                               <span>源自话题讨论 · 查看话题</span>
@@ -2790,7 +2678,7 @@ export function TimelinePane() {
                                       variant="ghost"
                                       onClick={() => void toggleReaction(activeConv.id, msg.id, emoji)}
                                       className={cn(
-                                        "h-6 gap-1 rounded-full border px-2 text-[11px] tabular-nums",
+                                        "h-6 max-compact:min-h-11 max-compact:min-w-11 gap-1 rounded-full border px-2 text-[11px] tabular-nums",
                                         info.reactedByMe
                                           ? "border-dl-lane-shared/40 bg-dl-lane-shared/14 text-dl-lane-shared font-semibold"
                                           : "border-dl-border-hairline bg-dl-surface-subtle/75 text-dl-text-secondary"
@@ -2813,7 +2701,7 @@ export function TimelinePane() {
                               data-testid="feishu-inline-topic-card"
                               onClick={() => openThreadInspector(msg.id)}
                               className={cn(
-                                "mt-1.5 flex h-auto w-fit min-w-[210px] max-w-[min(420px,80vw)] flex-col items-stretch gap-1 rounded-xl border border-dl-lane-shared/25 bg-dl-surface-subtle/85 px-3 py-2 text-left font-normal hover:border-dl-lane-shared/45 hover:bg-dl-lane-shared/[0.06]"
+                                "mt-1.5 flex h-auto w-fit min-w-[210px] max-compact:min-w-[min(196px,100%)] max-compact:max-w-full max-compact:min-h-11 max-w-[min(420px,80vw)] flex-col items-stretch gap-1 rounded-xl border border-dl-lane-shared/25 bg-dl-surface-subtle/85 px-3 py-2 text-left font-normal hover:border-dl-lane-shared/45 hover:bg-dl-lane-shared/[0.06]"
                               )}
                             >
                               {(msg.threadPreviewReplies || []).length > 0 && (
@@ -2859,13 +2747,14 @@ export function TimelinePane() {
                       >
                         <ContextMenuItem
                           icon={<Reply className="size-4" strokeWidth={1.85} />}
+                          disabled={Boolean(editingMsg) || !isDelivered}
                           onSelect={triggerStartReply}
                         >
                           引用回复
                         </ContextMenuItem>
                         <ContextMenuItem
                           icon={<MessageSquareText className="size-4" strokeWidth={1.85} />}
-                          onSelect={() => openThreadInspector(msg.id)}
+                          onSelect={() => openThreadInspector(msg.threadRootId || msg.id)}
                         >
                           展开话题讨论
                         </ContextMenuItem>
@@ -2891,10 +2780,8 @@ export function TimelinePane() {
                         </ContextMenuItem>
                         <ContextMenuItem
                           icon={<CheckSquare className="size-4" strokeWidth={1.85} />}
-                          onSelect={() => {
-                            setSelectMode(true);
-                            setSelectedMsgIds([msg.id]);
-                          }}
+                          disabled={!canForward}
+                          onSelect={() => startSelection(msg, true)}
                         >
                           多选转发
                         </ContextMenuItem>
@@ -2922,7 +2809,7 @@ export function TimelinePane() {
                             编辑消息
                           </ContextMenuItem>
                         )}
-                        {isOwn && !msg.recalledAt && (
+                        {isOwn && isDelivered && !msg.recalledAt && (
                           <ContextMenuItem
                             icon={<RotateCcw className="size-4" strokeWidth={1.85} />}
                             onSelect={() => void recallWorkspaceMessage(activeConv.id, msg.id)}
@@ -2933,6 +2820,7 @@ export function TimelinePane() {
                         <ContextMenuSeparator />
                         <ContextMenuItem
                           icon={<Forward className="size-4" strokeWidth={1.85} />}
+                          disabled={!canForward}
                           onSelect={triggerOpenForward}
                         >
                           转发消息
@@ -2952,10 +2840,10 @@ export function TimelinePane() {
                       </ContextMenuContent>
                     </ContextMenu>
 
-                    {/* Non-overlapping Inline Side Action Pill */}
+                    {/* Touch layouts keep only the menu trigger beside the bubble. */}
                     <div
-                      className={cn(
-                        "dl-glass-pill mb-0.5 flex shrink-0 items-center gap-0.5 self-center rounded-full border border-dl-border-hairline px-1 py-0.5",
+                      className={compactViewport ? "relative flex size-11 shrink-0 self-center" : cn(
+                        "bg-surface shadow-sm mb-0.5 flex shrink-0 items-center gap-0.5 self-center rounded-full border border-dl-border-hairline px-1 py-0.5",
                         "opacity-0 pointer-events-none transition-opacity duration-150",
                         "group-hover:opacity-100 group-hover:pointer-events-auto",
                         "focus-within:opacity-100 focus-within:pointer-events-auto"
@@ -2965,22 +2853,26 @@ export function TimelinePane() {
                         open={openReactionPickerMsgId === msg.id}
                         onOpenChange={(open) => setOpenReactionPickerMsgId(open ? msg.id : null)}
                       >
-                        <PopoverTrigger asChild>
-                          <IconButton
-                            size="sm"
-                            variant="ghost"
-                            className="size-6 rounded-full"
-                            label="添加表情回应"
-                          >
-                            <Smile className="size-3.5" strokeWidth={1.85} />
-                          </IconButton>
-                        </PopoverTrigger>
+                        {compactViewport ? (
+                          <PopoverAnchor className="pointer-events-none absolute inset-0" aria-hidden="true" />
+                        ) : (
+                          <PopoverTrigger asChild>
+                            <IconButton size="sm" variant="ghost" className="size-6 rounded-full" label="添加表情回应">
+                              <Smile className="size-3.5" strokeWidth={1.85} />
+                            </IconButton>
+                          </PopoverTrigger>
+                        )}
                         <PopoverContent
                           side="top"
                           align={isOwn ? "end" : "start"}
-                          className="p-1.5"
+                          aria-label="添加表情回应"
+                          className="max-h-[var(--radix-popover-content-available-height)] max-w-[calc(100vw-24px)] overflow-y-auto p-1.5"
+                          onEscapeKeyDown={() => {
+                            if (compactViewport) document.getElementById(`message-actions-${msg.id}`)?.focus();
+                          }}
                         >
                           <ReactionPickerPopoverContent
+                            packsOnly={compactViewport}
                             onSelectReaction={(key) => {
                               setOpenReactionPickerMsgId(null);
                               void toggleReaction(activeConv.id, msg.id, key);
@@ -2992,8 +2884,9 @@ export function TimelinePane() {
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="size-6 rounded-full"
+                        className="size-6 max-compact:hidden rounded-full"
                         label="引用回复"
+                        disabled={Boolean(editingMsg) || !isDelivered}
                         onClick={triggerStartReply}
                       >
                         <Reply className="size-3.5" strokeWidth={1.85} />
@@ -3002,7 +2895,7 @@ export function TimelinePane() {
                       <IconButton
                         size="sm"
                         variant="ghost"
-                        className="size-6 rounded-full"
+                        className="size-6 max-compact:hidden rounded-full"
                         label="话题回复"
                         onClick={() => openThreadInspector(msg.threadRootId || msg.id)}
                       >
@@ -3013,7 +2906,7 @@ export function TimelinePane() {
                         <IconButton
                           size="sm"
                           variant="ghost"
-                          className="size-6 rounded-full hover:text-dl-danger"
+                          className="size-6 max-compact:hidden rounded-full hover:text-dl-danger"
                           label="收藏贴纸"
                           onClick={triggerFavoriteSticker}
                         >
@@ -3026,28 +2919,45 @@ export function TimelinePane() {
                           <IconButton
                             size="sm"
                             variant="ghost"
-                            className="size-6 rounded-full"
+                            className="size-6 max-compact:size-11 rounded-full"
+                            id={`message-actions-${msg.id}`}
                             label="更多消息操作"
                           >
-                            <MoreHorizontal className="size-3.5" strokeWidth={1.9} />
+                            <MoreHorizontal className="size-3.5 max-compact:size-4" strokeWidth={1.9} />
                           </IconButton>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent
                           align={isOwn ? "end" : "start"}
+                          onCloseAutoFocus={() => {
+                            // Open after the menu releases its focus trap.
+                            if (reactionAfterMenuRef.current !== msg.id) return;
+                            reactionAfterMenuRef.current = null;
+                            setOpenReactionPickerMsgId(msg.id);
+                          }}
                           onQuickReaction={(emoji) => {
                             useRecentEmojisStore.getState().recordEmoji(emoji);
                             void toggleReaction(activeConv.id, msg.id, emoji);
                           }}
                         >
+                          {compactViewport && (
+                            <DropdownMenuItem
+                              icon={<Smile className="size-4" strokeWidth={1.85} />}
+                              disabled={!isDelivered || Boolean(msg.recalledAt)}
+                              onSelect={() => { reactionAfterMenuRef.current = msg.id; }}
+                            >
+                              更多表情回应
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem
                             icon={<Reply className="size-4" strokeWidth={1.85} />}
+                            disabled={Boolean(editingMsg) || !isDelivered}
                             onSelect={triggerStartReply}
                           >
                             引用回复
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             icon={<MessageSquareText className="size-4" strokeWidth={1.85} />}
-                            onSelect={() => openThreadInspector(msg.id)}
+                            onSelect={() => openThreadInspector(msg.threadRootId || msg.id)}
                           >
                             展开话题讨论
                           </DropdownMenuItem>
@@ -3073,10 +2983,8 @@ export function TimelinePane() {
                           </DropdownMenuItem>
                           <DropdownMenuItem
                             icon={<CheckSquare className="size-4" strokeWidth={1.85} />}
-                            onSelect={() => {
-                              setSelectMode(true);
-                              setSelectedMsgIds([msg.id]);
-                            }}
+                            disabled={!canForward}
+                            onSelect={() => startSelection(msg, true)}
                           >
                             多选转发
                           </DropdownMenuItem>
@@ -3104,7 +3012,7 @@ export function TimelinePane() {
                               编辑消息
                             </DropdownMenuItem>
                           )}
-                          {isOwn && !msg.recalledAt && (
+                          {isOwn && isDelivered && !msg.recalledAt && (
                             <DropdownMenuItem
                               icon={<RotateCcw className="size-4" strokeWidth={1.85} />}
                               onSelect={() => void recallWorkspaceMessage(activeConv.id, msg.id)}
@@ -3115,6 +3023,7 @@ export function TimelinePane() {
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
                             icon={<Forward className="size-4" strokeWidth={1.85} />}
+                            disabled={!canForward}
                             onSelect={triggerOpenForward}
                           >
                             转发消息
@@ -3138,6 +3047,22 @@ export function TimelinePane() {
                       </>
                     );
                   })()}
+                  {isOwn && receiptStatus === "failed" && msg.clientMessageId && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="gap-1 text-xs text-dl-danger max-compact:min-h-11"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void retryWorkspaceMessage(activeConv.id, msg.id);
+                      }}
+                    >
+                      <RotateCcw className="size-3.5" aria-hidden="true" />
+                      发送失败，重试
+                    </Button>
+                  )}
+                  </div>
                 </div>
               </React.Fragment>
             );
@@ -3147,7 +3072,7 @@ export function TimelinePane() {
       </div>
 
       {/* Floating Multi-line Vibrancy Composer */}
-      <div className="relative px-5 max-compact:px-3 max-narrow:px-2.5 pb-4 max-narrow:pb-3 pt-1.5 space-y-1.5">
+      <div hidden={selectMode} className="relative px-5 max-compact:px-3 max-narrow:px-2.5 pb-4 max-narrow:pb-3 pt-1.5 space-y-1.5">
         {!isNearBottom && messages.length > 0 && (
           <div className="pointer-events-none absolute right-6 -top-10 z-20 flex justify-end">
             <Button
@@ -3169,24 +3094,18 @@ export function TimelinePane() {
           </div>
         )}
 
-        {activeTypingText && (
-          <div
-            data-testid="timeline-typing-bar"
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-2 px-1.5 py-0.5 text-xs font-medium text-dl-lane-shared"
-          >
-            <span className="inline-flex items-center gap-0.5" aria-hidden="true">
-              <span className="size-1.5 rounded-full bg-dl-lane-shared animate-bounce motion-reduce:animate-none" />
-              <span className="size-1.5 rounded-full bg-dl-lane-shared animate-bounce motion-reduce:animate-none [animation-delay:140ms]" />
-              <span className="size-1.5 rounded-full bg-dl-lane-shared animate-bounce motion-reduce:animate-none [animation-delay:280ms]" />
-            </span>
-            <span className="truncate">{activeTypingText}</span>
+        {(editError || broadcastRisk) && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-1 px-3 py-1.5 text-xs text-dl-danger">
+            <span>{editConflict && reviewFailed ? "无法获取最新原文。修改已保留，请重试。" : editError || BROADCAST_WARNING}</span>
+            {editConflict && (
+              <Button type="button" variant="ghost" size="sm" busy={checkingEdit} onClick={() => void reviewEdit()}>
+                核对原文
+              </Button>
+            )}
           </div>
         )}
-
-        {workspaceUploadError && (
-          <div className="rounded-xl border border-dl-danger/30 bg-dl-danger/10 px-3 py-1.5 text-xs text-dl-danger">
+        {!editingMsg && workspaceUploadError && (
+          <div role="alert" className="rounded-xl border border-dl-danger/30 bg-dl-danger/10 px-3 py-1.5 text-xs text-dl-danger">
             {workspaceUploadError}
           </div>
         )}
@@ -3217,7 +3136,7 @@ export function TimelinePane() {
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => applyMentionCandidate(item.displayName)}
+                  onClick={() => applyMentionCandidate(item)}
                   className={cn(
                     "h-auto w-full justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs",
                     selected && "bg-dl-lane-shared/12 text-dl-lane-shared"
@@ -3302,56 +3221,48 @@ export function TimelinePane() {
           </div>
         )}
 
-        <AnimatePresence initial={false}>
-          {(replyTarget || editingMsg) && (
-            <motion.div
-              key="composer-context-bar"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 6 }}
-              transition={{ duration: 0.14 }}
-              className="dl-glass-elevated flex min-w-0 max-w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-dl-border-hairline px-3 py-1.5 text-xs"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                {editingMsg ? (
-                  <Pencil className="size-3.5 shrink-0 text-dl-lane-shared" strokeWidth={1.9} />
-                ) : (
-                  <Reply className="size-3.5 shrink-0 text-dl-text-tertiary" strokeWidth={1.9} />
-                )}
-                <span
-                  aria-hidden="true"
-                  className="h-3.5 w-[2px] shrink-0 rounded-full bg-dl-text-tertiary/40"
-                />
-                <div className="min-w-0 flex-1 truncate text-[12.5px] leading-snug text-dl-text-tertiary">
-                  <span className="font-medium text-dl-text-secondary">
-                    {editingMsg ? "编辑消息：" : `回复 ${replyTarget?.senderName || "成员"}：`}
-                  </span>
-                  <span>
-                    {(editingMsg ? editingMsg.plainText : replyTarget?.plainText) || "[媒体消息]"}
-                  </span>
-                </div>
+        {(replyToId || editingMsg) && (
+          <div
+            key="composer-context-bar"
+            className="dl-disclosure bg-surface flex min-w-0 max-w-full items-center justify-between gap-2.5 overflow-hidden rounded-xl border border-dl-border-hairline px-3 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+              {editingMsg ? (
+                <Pencil className="size-3.5 shrink-0 text-dl-lane-shared" strokeWidth={1.9} />
+              ) : (
+                <Reply className="size-3.5 shrink-0 text-dl-text-tertiary" strokeWidth={1.9} />
+              )}
+              <span
+                aria-hidden="true"
+                className="h-3.5 w-[2px] shrink-0 rounded-full bg-dl-text-tertiary/40"
+              />
+              <div className="min-w-0 flex-1 truncate text-[12.5px] leading-snug text-dl-text-tertiary">
+                <span className="font-medium text-dl-text-secondary">
+                  {editingMsg ? "编辑消息：" : `回复 ${replyTarget?.senderName || "成员"}：`}
+                </span>
+                <span>
+                  {editingMsg?.attachments?.length
+                    ? `保留 ${editingMsg.attachments.length} 个附件`
+                    : (editingMsg?.plainText || replyTarget?.plainText || (replyTarget ? "[媒体消息]" : "原消息尚未加载"))}
+                </span>
               </div>
-              <IconButton
-                size="sm"
-                variant="ghost"
-                className="size-6 rounded-full shrink-0"
-                label="取消回复或编辑"
-                onClick={() => {
-                  setReplyToId(undefined);
-                  setEditingMessageId(null);
-                  if (editingMsg) setDraft(activeConv.id, "");
-                }}
-              >
-                <X className="size-3.5" strokeWidth={1.9} />
-              </IconButton>
-            </motion.div>
-          )}
-        </AnimatePresence>
+            </div>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              className="size-6 rounded-full shrink-0 max-compact:size-11"
+              label="取消回复或编辑"
+              onClick={cancelReplyOrEdit}
+            >
+              <X className="size-3.5" strokeWidth={1.9} />
+            </IconButton>
+          </div>
+        )}
 
-        {pendingAttachments.length > 0 && (
+        {!editingMsg && pendingAttachments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-dl-border-hairline bg-dl-surface-subtle/60 px-2.5 py-1.5">
             {pendingAttachments.map((att) => {
-              const isThumb = safeInlineImageMime(att.mimeType) && Boolean(att.url);
+              const isThumb = canPreviewWorkspaceImage(att.mimeType, att.url);
               return (
                 <div
                   key={att.id}
@@ -3372,22 +3283,15 @@ export function TimelinePane() {
                   )}
                   <span className="truncate max-w-[150px] font-medium">{att.fileName}</span>
                   <span className="shrink-0 text-[10px] text-dl-text-tertiary">
-                    {formatBytes(att.byteSize)}
+                    {formatAttachmentSize(att.byteSize)}
                   </span>
                   <IconButton
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="size-5 rounded-full shrink-0"
+                    className="size-5 rounded-full shrink-0 max-compact:size-11"
                     label={`移除待发附件 ${att.fileName}`}
-                    onClick={() =>
-                      setPendingAttachmentsByConv((prev) => ({
-                        ...prev,
-                        [activeConv.id]: (prev[activeConv.id] || []).filter(
-                          (item) => item.id !== att.id
-                        ),
-                      }))
-                    }
+                    onClick={() => removePendingAttachment(activeConv.id, att)}
                   >
                     <X className="size-3" strokeWidth={2} />
                   </IconButton>
@@ -3397,7 +3301,7 @@ export function TimelinePane() {
           </div>
         )}
 
-        {hugePasteByConv[activeConv.id] && (
+        {!editingMsg && hugePasteByConv[activeConv.id] && (
           <div
             data-testid="huge-paste-prompt-bar"
             className="dl-glass-elevated flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dl-lane-shared/35 bg-dl-lane-shared/8 px-3 py-2 text-xs"
@@ -3428,10 +3332,18 @@ export function TimelinePane() {
                   const txtFile = new File([entry.text], `snippet-${stamp}.txt`, {
                     type: "text/plain",
                   });
-                  setHugePasteByConv((prev) => ({ ...prev, [convId]: undefined }));
-                  setDraft(convId, entry.preDraft, replyToId);
-                  setCursorPos(entry.preDraft.length);
-                  await uploadWorkspaceFiles(convId, [txtFile]);
+                  if (!await uploadWorkspaceFiles(convId, [txtFile])) return;
+                  const latest = useWorkspaceStore.getState();
+                  const current = latest.drafts[convId];
+                  if (latest.sessionEpoch !== sessionEpoch || !latest.conversations[convId] || !current) return;
+                  setHugePasteByConv((prev) => prev[convId] === entry ? { ...prev, [convId]: undefined } : prev);
+                  // Only remove the original pasted range. The user may have continued
+                  // typing or switched conversations while the attachment uploaded.
+                  if (!current.text.startsWith(entry.text, entry.offset)) return;
+                  const next = current.text.slice(0, entry.offset) + entry.replaced +
+                    current.text.slice(entry.offset + entry.text.length);
+                  setDraft(convId, editDraftText(current, next, entry.offset + entry.replaced.length));
+                  if (latest.activeConversationId === convId) setCursorPos(next.length);
                 }}
               >
                 转为 .txt 附件发送
@@ -3453,8 +3365,9 @@ export function TimelinePane() {
         )}
 
         <form
+          key={composerKey}
           onSubmit={handleSubmit}
-          className="dl-glass-pill flex items-end gap-1.5 rounded-2xl border border-dl-border-hairline px-2.5 max-narrow:px-2 py-2 max-narrow:py-1.5 transition-shadow focus-within:border-dl-lane-shared/45"
+          className="dl-glass-pill flex items-end gap-1.5 max-compact:gap-0.5 rounded-2xl border border-dl-border-hairline px-2.5 max-compact:px-1 py-2 max-compact:py-1 transition-shadow focus-within:border-dl-lane-shared/45"
         >
           <input
             ref={wsFileInputRef}
@@ -3465,14 +3378,14 @@ export function TimelinePane() {
             onChange={(e) => void handleWorkspaceFileSelect(e)}
           />
 
-          {hasBotInConversation && (
+          {!editingMsg && hasBotInConversation && (
             <Popover>
               <PopoverTrigger asChild>
                 <IconButton
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="rounded-xl shrink-0"
+                  className="rounded-xl shrink-0 max-compact:size-11"
                   label="Slash 快捷指令与动作"
                 >
                   <Slash className="size-4" strokeWidth={1.85} />
@@ -3504,38 +3417,40 @@ export function TimelinePane() {
             </Popover>
           )}
 
-          <IconButton
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="rounded-xl shrink-0 text-dl-text-secondary hover:text-dl-lane-shared"
-            disabled={Boolean(editingMsg) || uploadingWorkspaceFile}
-            label="上传文件附件"
-            onClick={() => wsFileInputRef.current?.click()}
-          >
-            <Paperclip className="size-4" strokeWidth={1.85} />
-          </IconButton>
+          {!editingMsg && (
+            <>
+              <IconButton
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="rounded-xl shrink-0 text-dl-text-secondary hover:text-dl-lane-shared max-compact:size-11"
+                disabled={uploadingWorkspaceFile}
+                label="上传文件附件"
+                onClick={() => wsFileInputRef.current?.click()}
+              >
+                <Paperclip className="size-4" strokeWidth={1.85} />
+              </IconButton>
 
-          <EmoteStickerPopover
-            lane="workspace"
-            conversationId={activeConv.id}
-            replyToId={replyToId}
-            disabled={Boolean(editingMsg)}
-            onInsertText={(t) => {
-              const next = `${draft}${t}`;
-              setDraft(activeConv.id, next, replyToId);
-              setCursorPos(next.length);
-              composerRef.current?.focus();
-            }}
-          />
+              <EmoteStickerPopover
+                lane="workspace"
+                conversationId={activeConv.id}
+                replyToId={replyToId}
+                disabled={isComposingIme}
+                onInsertText={(text) => {
+                  if (isComposingIme) return;
+                  insertComposerText(composerRef.current, text, commitWorkspaceText);
+                }}
+              />
+            </>
+          )}
 
           <div className="relative flex min-w-0 flex-1 items-center">
             {!draft && !isComposingIme && (
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center truncate text-sm text-dl-text-tertiary select-none"
+                className="pointer-events-none absolute inset-y-0 left-0 right-0 flex items-center truncate text-sm max-compact:text-base/5 text-dl-text-tertiary select-none"
               >
-                {`发送消息到 ${activeConv.title}…`}
+                {editingMsg ? "编辑消息…" : compactViewport ? "输入消息…" : `发送消息到 ${activeConv.title}…`}
               </span>
             )}
             <textarea
@@ -3547,11 +3462,16 @@ export function TimelinePane() {
               aria-activedescendant={mentionAutocomplete ? `workspace-mention-option-${mentionMenuIdx % mentionAutocomplete.items.length}` : slashAutocomplete ? `workspace-slash-option-${slashMenuIdx % slashAutocomplete.items.length}` : undefined}
               rows={1}
               value={draft}
-              aria-label={`发送消息到 ${activeConv.title}`}
+              aria-label={editingMsg ? "编辑消息" : `发送消息到 ${activeConv.title}`}
               onCompositionStart={() => setIsComposingIme(true)}
               onCompositionEnd={() => setIsComposingIme(false)}
-              onClick={(e) => setCursorPos(e.currentTarget.selectionStart || 0)}
-            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart || 0)}
+              onSelect={(e) => {
+                const { selectionStart, selectionEnd } = e.currentTarget;
+                selectedDraftRange.current = selectionStart === selectionEnd ? undefined : { start: selectionStart, end: selectionEnd };
+                const next = selectionStart === selectionEnd ? selectionStart : 0;
+                if (next !== cursorPos) setDismissedTriggerKey("");
+                setCursorPos(next);
+              }}
             onPaste={(e) => {
               if (editingMsg) return;
               const files = Array.from(e.clipboardData?.files || []);
@@ -3560,26 +3480,35 @@ export function TimelinePane() {
                 void uploadWorkspaceFiles(activeConv.id, files);
                 return;
               }
-              const pastedText = e.clipboardData?.getData("text/plain") || "";
+              const pastedText = (e.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
               if (pastedText.length > HUGE_PASTE_CHAR_THRESHOLD) {
+                const { selectionStart, selectionEnd } = e.currentTarget;
+                const replaced = draft.slice(selectionStart, selectionEnd);
                 setHugePasteByConv((prev) => ({
                   ...prev,
-                  [activeConv.id]: { text: pastedText, preDraft: draft },
+                  [activeConv.id]: { text: pastedText, offset: selectionStart, replaced },
                 }));
               }
             }}
             onChange={(e) => {
               const val = e.target.value;
-              setCursorPos(e.target.selectionStart ?? val.length);
               setMentionMenuIdx(0);
               setSlashMenuIdx(0);
-              setDraft(activeConv.id, val, replyToId);
-              if (val.trim()) {
-                emitHumanTypingThrottled(activeConv.id, activeConv.kind);
+              if (editingMsg) {
+                setEditText(val, e.currentTarget.selectionStart, selectedDraftRange.current);
+                selectedDraftRange.current = undefined;
+                return;
               }
+              const paste = hugePasteByConv[activeConv.id];
+              if (paste && !val.startsWith(paste.text, paste.offset)) {
+                setHugePasteByConv((prev) => ({ ...prev, [activeConv.id]: undefined }));
+              }
+              commitWorkspaceText(val, e.target.selectionStart ?? val.length);
+              if (val.trim()) scheduleTyping(activeConv.id, activeConv.kind);
+              else cancelTypingNotice();
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isComposingIme || e.nativeEvent.isComposing || isImeCompositionEnter(e.nativeEvent)) return;
 
               if (mentionAutocomplete && mentionAutocomplete.items.length > 0) {
                 const count = mentionAutocomplete.items.length;
@@ -3596,7 +3525,7 @@ export function TimelinePane() {
                 if (e.key === "Enter" || e.key === "Tab") {
                   e.preventDefault();
                   const chosen = mentionAutocomplete.items[mentionMenuIdx % count];
-                  if (chosen) applyMentionCandidate(chosen.displayName);
+                  if (chosen) applyMentionCandidate(chosen);
                   return;
                 }
                 if (e.key === "Escape") {
@@ -3631,11 +3560,9 @@ export function TimelinePane() {
                 }
               }
 
-              if (e.key === "Escape" && (editingMsg || replyTarget)) {
+              if (e.key === "Escape" && (editingMsg || replyToId)) {
                 e.preventDefault();
-                setReplyToId(undefined);
-                setEditingMessageId(null);
-                if (editingMsg) setDraft(activeConv.id, "");
+                cancelReplyOrEdit();
                 return;
               }
 
@@ -3650,19 +3577,15 @@ export function TimelinePane() {
                   .find(
                     (m) =>
                       m.senderId === currentUser?.id &&
+                      m.status !== "failed" &&
+                      m.status !== "sending" &&
                       !m.recalledAt &&
-                      !m.card &&
-                      Boolean(m.plainText) &&
-                      m.plainText !== "[文件]" &&
-                      !m.blocks?.some(
-                        (b) => b.type === "emoji" || b.type === "emote_collection"
-                      )
+                      canEditMessageBody(m)
                   );
                 if (lastEditable) {
                   e.preventDefault();
-                  setEditingMessageId(lastEditable.id);
-                  setDraft(activeConv.id, lastEditable.plainText);
-                  setCursorPos(lastEditable.plainText.length);
+                  selectedDraftRange.current = undefined;
+                  setCursorPos(startEdit(lastEditable) ?? null);
                   return;
                 }
               }
@@ -3672,30 +3595,33 @@ export function TimelinePane() {
                 void submitCurrentMessage();
               }
             }}
-            placeholder={`发送消息到 ${activeConv.title}…`}
-            className="dl-scroll max-h-[132px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-1 text-sm leading-5 text-dl-text-primary placeholder:text-transparent focus:outline-none"
+            placeholder={editingMsg ? "编辑消息…" : `发送消息到 ${activeConv.title}…`}
+            className="dl-scroll max-h-[132px] min-h-[24px] max-compact:min-h-11 max-compact:py-3 max-compact:text-base/5 min-w-0 flex-1 resize-none bg-transparent py-1 text-sm leading-5 text-dl-text-primary placeholder:text-transparent placeholder:whitespace-nowrap focus:outline-none"
           />
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <span className="hidden wide:inline-flex items-center gap-1 text-[10px] text-dl-text-tertiary select-none">
+              <kbd className="dl-kbd">Shift</kbd>
+              <span>+</span>
               <kbd className="dl-kbd">↵</kbd>
-              <span>发送</span>
+              <span>换行</span>
             </span>
             <Button
               type="submit"
               size="sm"
               variant="primary"
-              busy={uploadingWorkspaceFile}
+              busy={editingMsg ? savingEdit : uploadingWorkspaceFile}
               disabled={
                 editingMsg
-                  ? !draft.trim()
-                  : !draft.trim() && pendingAttachments.length === 0
+                  ? editConflict || editUnchanged || !draft.trim()
+                  : broadcastRisk || (!draft.trim() && pendingAttachments.length === 0)
               }
-              className="h-8 gap-1.5 rounded-xl px-3 max-narrow:px-2.5"
+              aria-label={editingMsg ? "保存" : "发送"}
+              className="h-8 max-compact:size-11 gap-1.5 rounded-xl px-3 max-compact:p-0"
             >
-              <SendHorizontal className="size-3.5 shrink-0" strokeWidth={2} />
-              <span>{editingMsg ? "保存" : "发送"}</span>
+              {editingMsg ? <Check className="size-4 shrink-0" /> : <SendHorizontal className="size-3.5 shrink-0" strokeWidth={2} />}
+              <span className="max-compact:hidden">{editingMsg ? "保存" : "发送"}</span>
             </Button>
           </div>
         </form>
@@ -3703,8 +3629,8 @@ export function TimelinePane() {
 
       {/* Multi-Select Action Bar */}
       {selectMode && (
-        <div className="border-t border-dl-border-hairline bg-dl-surface-raised/90 px-4 py-2.5 flex items-center justify-between gap-3">
-          <span className="text-xs font-medium text-dl-text-primary tabular-nums">
+        <div className="border-t border-dl-border-hairline bg-dl-surface-raised/90 px-4 py-2.5 flex items-center justify-between gap-3 max-narrow:px-2 max-narrow:gap-1">
+          <span role="status" className="text-xs font-medium text-dl-text-primary tabular-nums">
             已选择 {selectedMsgIds.length} 条消息
           </span>
           <div className="flex items-center gap-2">
@@ -3712,10 +3638,8 @@ export function TimelinePane() {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setSelectMode(false);
-                setSelectedMsgIds([]);
-              }}
+              className="max-compact:min-h-11"
+              onClick={cancelSelection}
             >
               取消
             </Button>
@@ -3724,12 +3648,8 @@ export function TimelinePane() {
               variant="primary"
               size="sm"
               disabled={selectedMsgIds.length === 0}
-              className="gap-1.5"
-              onClick={() => {
-                setForwardMsgIds(selectedMsgIds);
-                setForwardTargetConvId("");
-                setForwardFilter("");
-              }}
+              className="gap-1.5 max-compact:min-h-11"
+              onClick={chooseRecipient}
             >
               <Forward className="size-3.5" />
               逐条转发 ({selectedMsgIds.length})
@@ -3738,81 +3658,39 @@ export function TimelinePane() {
         </div>
       )}
 
-      {/* Forward Dialog */}
-      <Dialog
-        open={activeForwardIds.length > 0}
-        onOpenChange={(open) => {
-          if (!open) {
-            setForwardMsgId(null);
-            setForwardMsgIds([]);
-            setForwardFilter("");
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {activeForwardIds.length > 1
-                ? `转发 ${activeForwardIds.length} 条消息`
-                : "转发消息"}
-            </DialogTitle>
+      {forward?.sourceId === activeConv.id && (
+        <ForwardMessageDialog messageIds={forward.ids} onClose={closeRecipient} />
+      )}
+
+      <Dialog open={review !== undefined} onOpenChange={(open) => { if (!open) closeReview(false); }}>
+        <DialogContent size="sm">
+          <DialogHeader className="shrink-0 [@media(max-height:440px)]:py-2.5">
+            <DialogTitle>核对原文</DialogTitle>
+            <DialogDescription>继续编辑后，点保存才会更新消息。</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3 p-6 max-narrow:p-4 pt-4">
-            <Input
-              value={forwardFilter}
-              onChange={(e) => setForwardFilter(e.target.value)}
-              placeholder="搜索目标会话或群聊…"
-              aria-label="搜索转发目标会话"
-            />
-            <div className="dl-scroll max-h-56 overflow-y-auto space-y-1 rounded-xl border border-dl-border-hairline p-1.5">
-              {conversationOrder
-                .map((id) => conversations[id])
-                .filter((c): c is NonNullable<typeof c> => Boolean(c))
-                .filter(
-                  (c) =>
-                    !forwardFilter.trim() ||
-                    c.title.toLowerCase().includes(forwardFilter.trim().toLowerCase())
-                )
-                .map((c) => {
-                  const selected = forwardTargetConvId === c.id;
-                  return (
-                    <Button
-                      key={c.id}
-                      type="button"
-                      variant={selected ? "secondary" : "ghost"}
-                      size="sm"
-                      className="w-full justify-between rounded-lg px-2.5 py-2 text-left"
-                      onClick={() => setForwardTargetConvId(c.id)}
-                    >
-                      <span className="truncate text-xs font-medium text-dl-text-primary">
-                        {c.title}
-                      </span>
-                      {selected && <Check className="size-3.5 shrink-0 text-dl-lane-shared" />}
-                    </Button>
-                  );
-                })}
+          <div
+            role="region"
+            aria-label="两个版本的内容"
+            tabIndex={0}
+            className="dl-scroll min-h-0 space-y-4 overflow-y-auto overscroll-contain px-6 py-4 text-sm max-narrow:px-4 [@media(max-height:440px)]:space-y-2 [@media(max-height:440px)]:py-2"
+          >
+            <div>
+              <h3 className="mb-1.5 text-[13px] font-medium text-dl-text-secondary">最新原文</h3>
+              <p className="select-text whitespace-pre-wrap rounded-xl bg-dl-surface-subtle p-3 leading-relaxed [overflow-wrap:anywhere] [@media(max-height:440px)]:py-2 [@media(max-height:440px)]:leading-5">
+                {review}
+              </p>
             </div>
-            <div className="flex justify-end gap-2">
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setForwardMsgId(null);
-                  setForwardMsgIds([]);
-                  setForwardFilter("");
-                }}
-              >
-                取消
-              </Button>
-              <Button
-                variant="primary"
-                busy={forwarding}
-                disabled={!forwardTargetConvId}
-                onClick={() => void handleForwardSubmit()}
-              >
-                确认转发
-              </Button>
+            <div>
+              <h3 className="mb-1.5 text-[13px] font-medium text-dl-text-secondary">你的修改</h3>
+              <p className="select-text whitespace-pre-wrap rounded-xl bg-dl-lane-shared/10 p-3 leading-relaxed [overflow-wrap:anywhere] [@media(max-height:440px)]:py-2 [@media(max-height:440px)]:leading-5">
+                {editText}
+              </p>
             </div>
           </div>
+          <DialogFooter className="shrink-0 flex-wrap max-narrow:px-4">
+            <Button type="button" className="max-compact:min-h-11" variant="ghost" onClick={() => closeReview(false)}>返回</Button>
+            <Button type="button" className="max-compact:min-h-11" variant="primary" onClick={() => closeReview(true)}>保留修改继续编辑</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

@@ -1947,7 +1947,7 @@ export function SpaceAdminConsole() {
                         </div>
                       )}
                     </div>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-dl-lane-shared px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:opacity-95">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-dl-lane-shared px-3.5 py-2 text-xs font-semibold text-dl-on-shared shadow-xs transition hover:opacity-95">
                       <Smartphone className="size-3.5" strokeWidth={2} />
                       <span>{busyMobAction === "upload" ? "正在上传解析…" : "上传签名 APK"}</span>
                       <input
