@@ -44,10 +44,20 @@ node scripts/backend/candidate-gateway-smoke.mjs http://127.0.0.1:8788 --synthet
 
 It verifies HTTP health, frontend delivery, unauthenticated Workspace denial,
 the WebSocket hello authentication error and policy close, and public denial
-of `/readyz`, `/healthz`, and `/metrics`. It also creates one transient P2P room
-without sending chat/file content. Use it only against this synthetic candidate,
-never production. Passing this smoke check is not authenticated browser parity,
-worker delivery verification, a rollback rehearsal, or permission to deploy.
+of `/readyz`, `/healthz`, and `/metrics`. It creates one transient P2P room
+without sending chat or file content. Run it only against a synthetic candidate.
+Authenticated browser parity, worker delivery, rollback and production approval
+remain separate gates.
+
+For P2P, Workspace and the bot gateway, the smoke also exercises upgrades with
+a browser `Origin`. The bot request declares the checked-out SDK version.
+An upgrade from the exact loopback origin must succeed. The same host with
+the candidate port omitted must be denied. Nginx passes the original HTTP
+authority, including the non-default port, in `Host` on these routes. Its
+normalized `$host` otherwise drops the port and Go rejects same-origin browsers.
+The proxy must leave `Origin` untouched and must never turn a client-supplied
+forwarding header into a trusted origin. A successful upgrade alone grants no
+access to Workspace messages or bot operations.
 
 The Go runtime images include the read-only
 `/usr/local/bin/duallane-healthcheck` helper. It accepts one literal-loopback
