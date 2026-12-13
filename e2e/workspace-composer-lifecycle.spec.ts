@@ -501,9 +501,16 @@ test("return unread still jumps to an off-screen start in a long conversation", 
   const banner = page.getByTestId("return-unread-banner");
   await expect(first).not.toBeInViewport();
   await expect(banner).toBeVisible();
+  // A manual scroll immediately after the jump must not depend on wall-clock time.
+  await page.clock.setFixedTime(new Date());
   await banner.click();
   await expect(boundary).toBeInViewport({ ratio: 1 });
   await expect(first).toBeInViewport({ ratio: 1 });
+  await expect(banner).toHaveCount(0);
+  const bottom = page.getByTestId("scroll-to-bottom-btn");
+  await expect(bottom).toBeVisible();
+  await timeline.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(bottom).toHaveCount(0);
   await expect(banner).toHaveCount(0);
 });
 

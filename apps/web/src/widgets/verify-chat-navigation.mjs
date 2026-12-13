@@ -23,13 +23,16 @@ try {
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/api/**", (route) => route.fulfill({ contentType: "application/json", body: JSON.stringify({ settings: {}, commands: [], threads: [], preferences: {} }) }));
     const acknowledged = [];
+    const readSeq = new Map([["async-new-0", 85], ["after-read-request", 86], ["active-during-read", 87]]);
     let releaseRead;
     await page.route("**/api/v1/conversations/*/read", async (route) => {
       const marker = route.request().postDataJSON();
       acknowledged.push(marker);
-      if (marker.messageId === "async-new-0") await new Promise((resolve) => { releaseRead = resolve; });
+      if (marker.messageId === "async-new-0" || marker.messageId === "after-read-request") {
+        await new Promise((resolve) => { releaseRead = resolve; });
+      }
       await route.fulfill({ json: { ok: true, lastReadMessageId: marker.messageId, unreadCount: 0,
-        lastReadSeq: marker.messageId === "async-new-0" ? 85 : 86 } });
+        lastReadSeq: readSeq.get(marker.messageId) } });
     });
     await page.goto(origin + "/workspace?preview=1");
     await page.locator('section[aria-label="共享空间对话"]').waitFor({ state: "attached" });
@@ -224,7 +227,17 @@ try {
       window.dispatchEvent(new window.Event("focus"));
     });
     await expect.poll(() => acknowledged).toEqual([{ messageId: "async-new-0" }, { messageId: "after-read-request" }]);
-    await expect.poll(() => page.evaluate(() => window.chatFixture.ws.getState().conversations["chat-a"].unreadCount)).toBe(0);
+    // A visible tail that changes during the second write must advance without a focus change.
+    await page.evaluate(() => {
+      window.chatFixture.append("active-during-read", { createdAt: "2026-11-17T06:05:00Z", creationSeq: 87 });
+    });
+    await expect(timeline.locator('[data-message-id="active-during-read"]')).toBeInViewport({ ratio: 1 });
+    releaseRead();
+    await expect.poll(() => acknowledged.map(({ messageId }) => messageId)).toEqual([...readSeq.keys()]);
+    await expect.poll(() => page.evaluate(() => {
+      const conversation = window.chatFixture.ws.getState().conversations["chat-a"];
+      return [conversation.lastReadMessageId, conversation.lastReadSeq, conversation.unreadCount];
+    })).toEqual(["active-during-read", 87, 0]);
 
     await page.evaluate(() => {
       const { ws } = window.chatFixture;
@@ -234,7 +247,7 @@ try {
       } } }));
       ws.getState().selectConversation("chat-a");
     });
-    await expect(banner).toHaveText("150 条新消息 · 当前可回看 85 条");
+    await expect(banner).toHaveText("150 条新消息 · 当前可回看 86 条");
     await page.route(historyURL, async (route) => {
       if (new URL(route.request().url()).searchParams.get("around") !== "outside-window") return route.fallback();
       await route.fulfill({ json: { messages: [{
@@ -246,7 +259,7 @@ try {
     await banner.click();
     const partial = timeline.getByRole("separator", { name: "当前可回看的新消息" });
     await expect(timeline.locator('[role="separator"] + [data-message-id="outside-window"]')).toBeInViewport({ ratio: 1 });
-    await expect(partial).toHaveText("当前可回看的新消息 · 86 条");
+    await expect(partial).toHaveText("当前可回看的新消息 · 87 条");
     await expect(page.getByRole("button", { name: "继续加载后续消息" })).toBeVisible();
     // Replacing this visit's pages must not restore its consumed shortcut.
     await page.evaluate(() => window.chatFixture.ws.setState((s) => ({

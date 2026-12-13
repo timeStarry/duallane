@@ -818,12 +818,11 @@ function WorkspaceTimelinePane() {
   const canReadTimeline = chatVisible && foreground && !(compactViewport && inspectorOpen) && !settingsOpen &&
     !adminConsoleOpen && !searchOpen && !lightboxOpen;
   const entryRevisionRef = useRef<number | undefined>(undefined);
-  const readCandidateRef = useRef<{
-    conversationId: string;
+  const pendingReadRef = useRef<{
+    timer: number;
     tailId: string;
     anchorId: string;
   } | null>(null);
-  const programmaticScrollLockUntilRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const pinnedConvRef = useRef<{ convId: string | null; populated: boolean }>({
@@ -1287,8 +1286,8 @@ function WorkspaceTimelinePane() {
     return () => { active = false; observer.disconnect(); };
   }, [activeEntry?.revision, watchedUnreadId, dismissUnreadBar]);
 
-  // Start smooth scrolling only after the bar has left the layout. Chromium
-  // otherwise clamps the old tail during resize and can cancel the animation.
+  // Land before the resized list emits its first scroll. An animated jump can
+  // still report the old tail and let ResizeObserver pin the list there again.
   useIsomorphicLayoutEffect(() => {
     const revision = localUnreadJump.current;
     if (revision === null) return;
@@ -1297,15 +1296,10 @@ function WorkspaceTimelinePane() {
     const target = unreadDividerRef.current;
     if (revision !== activeEntry?.revision || revision !== dismissedUnreadRevision || !timeline || !target) return;
     const offset = target.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
-    const top = Math.max(0, timeline.scrollTop + offset - 16);
-    const near = timeline.scrollHeight - timeline.clientHeight - top <= TIMELINE_BOTTOM_DISTANCE;
+    timeline.scrollTop = Math.max(0, timeline.scrollTop + offset - 16);
+    const near = atTimelineBottom(timeline);
     isNearBottomRef.current = near;
     setIsNearBottom(near);
-    programmaticScrollLockUntilRef.current = near ? 0 : Date.now() + 750;
-    timeline.scrollTo({
-      top,
-      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-    });
   }, [activeEntry?.revision, dismissedUnreadRevision]);
 
   const readAnchorInfo = useMemo(() => {
@@ -1324,31 +1318,35 @@ function WorkspaceTimelinePane() {
       seqAdvances || (activeConv.unreadCount > 0 && anchor.id !== activeConv.lastReadMessageId);
     if (!needsAdvance) return null;
     return {
-      conversationId: activeConv.id,
       tailId: tail.id,
       anchorId: anchor.id,
     };
   }, [activeConv, messages]);
 
-  useEffect(() => {
-    readCandidateRef.current = readAnchorInfo;
-  }, [readAnchorInfo]);
+  const readAnchorId = readAnchorInfo?.anchorId;
+  const readTailId = readAnchorInfo?.tailId;
+  const canAdvanceRead = canReadTimeline && isNearBottom && !highlightedMessageId &&
+    connectionStatus === "connected" && activeEntry?.history === "ready" && readAnchorInfo !== null;
 
-  const needsReadAdvance = Boolean(readAnchorInfo);
+  // The timer belongs to a visible visit. A different visit must observe its own tail.
+  useIsomorphicLayoutEffect(() => () => {
+    if (pendingReadRef.current) window.clearTimeout(pendingReadRef.current.timer);
+    pendingReadRef.current = null;
+  }, [activeConversationId, activeEntry?.revision, canAdvanceRead, currentUser?.id]);
 
-  useEffect(() => {
-    if (
-      !canReadTimeline ||
-      !isNearBottom ||
-      highlightedMessageId ||
-      connectionStatus !== "connected" ||
-      !needsReadAdvance ||
-      activeEntry?.history !== "ready"
-    ) {
+  useIsomorphicLayoutEffect(() => {
+    if (!canAdvanceRead || !activeConversationId || !readAnchorId || !readTailId) return;
+
+    // Keep the original deadline during a burst. An arrival after it fires gets
+    // a new visibility check even while the previous HTTP receipt is pending.
+    if (pendingReadRef.current) {
+      pendingReadRef.current.tailId = readTailId;
+      pendingReadRef.current.anchorId = readAnchorId;
       return;
     }
     const timer = window.setTimeout(() => {
-      const candidate = readCandidateRef.current;
+      const candidate = pendingReadRef.current;
+      pendingReadRef.current = null;
       const timeline = scrollRef.current;
       if (!candidate || !timeline) return;
       const row = timeline.querySelector(`[data-message-id="${CSS.escape(candidate.tailId)}"]`);
@@ -1365,20 +1363,18 @@ function WorkspaceTimelinePane() {
       const viewport = timeline.getBoundingClientRect();
       const bounds = row.getBoundingClientRect();
       if (bounds.top < viewport.bottom && bounds.bottom > viewport.top) {
-        void markVisibleConversationRead(candidate.conversationId, candidate.anchorId);
+        void markVisibleConversationRead(activeConversationId, candidate.anchorId);
       }
     }, 180);
-    return () => window.clearTimeout(timer);
+    pendingReadRef.current = { timer, tailId: readTailId, anchorId: readAnchorId };
   }, [
     activeConversationId,
-    activeEntry?.history,
     activeEntry?.revision,
-    canReadTimeline,
-    connectionStatus,
-    highlightedMessageId,
-    isNearBottom,
+    canAdvanceRead,
+    currentUser?.id,
     markVisibleConversationRead,
-    needsReadAdvance,
+    readAnchorId,
+    readTailId,
   ]);
 
   // The keyboard and the composer resize the viewport independently of message content.
@@ -1430,7 +1426,6 @@ function WorkspaceTimelinePane() {
         : highlightedMessageId.replace(/["\\]/g, "\\$&");
     const el = scrollRef.current.querySelector(`[data-message-id="${escapedId}"]`);
     if (el) {
-      programmaticScrollLockUntilRef.current = 0;
       el.scrollIntoView({ behavior: "auto", block: "center" });
       // Centering a visible target can leave scrollTop unchanged and emit no scroll event.
       const near = atTimelineBottom(scrollRef.current);
@@ -1521,14 +1516,7 @@ function WorkspaceTimelinePane() {
 
   const scrollToTimelineBottom = () => {
     dismissHistoryTarget();
-    programmaticScrollLockUntilRef.current = 0;
-    if (scrollRef.current) {
-      scrollRef.current.scrollTo?.({
-        top: scrollRef.current.scrollHeight,
-        behavior: "smooth",
-      });
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     if (canReadTimeline) recordSeenIncoming(activeEntry?.revision, liveIncomingIds);
@@ -1914,11 +1902,9 @@ function WorkspaceTimelinePane() {
         onScroll={(e) => {
           const el = e.currentTarget;
           const near = atTimelineBottom(el);
-          if (Date.now() >= programmaticScrollLockUntilRef.current || !near) {
-            isNearBottomRef.current = near;
-            setIsNearBottom(near);
-            if (near && canReadTimeline) recordSeenIncoming(activeEntry?.revision, liveIncomingIds);
-          }
+          isNearBottomRef.current = near;
+          setIsNearBottom(near);
+          if (near && canReadTimeline) recordSeenIncoming(activeEntry?.revision, liveIncomingIds);
           if (
             el.scrollTop < 120 && !highlightedMessageId &&
             hasMoreBeforeByConv[activeConv.id] !== false &&
