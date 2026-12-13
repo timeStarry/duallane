@@ -145,6 +145,36 @@ func TestPGEventReplayVisibilityAndWindow(t *testing.T) {
 	if pin["canUnpin"] != false {
 		t.Fatalf("viewer pin capabilities = %#v", pin)
 	}
+	t.Run("conversation snapshots expire with the replay", func(t *testing.T) {
+		const conversationID = "conv-events"
+		actor := &auth.Actor{ID: "usr_viewer", Kind: "human", Role: "member"}
+		event := EventRecord{SpaceID: DefaultSpaceID, Type: "conversation.updated"}
+		payload := map[string]any{"conversationId": conversationID}
+		readTitle := func(projector PayloadProjector) string {
+			t.Helper()
+			projected, err := projector.ProjectEventPayload(ctx, actor, event, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conversation, ok := projected["conversation"].(map[string]any)
+			if !ok {
+				t.Fatal("missing projected conversation")
+			}
+			return stringField(conversation, "title")
+		}
+		first := repository.newReplayProjector()
+		original := readTitle(first)
+		mustExecEventPG(t, ctx, conn, "UPDATE conversations SET title = 'Next' WHERE id = $1", conversationID)
+		defer mustExecEventPG(t, ctx, conn, "UPDATE conversations SET title = $1 WHERE id = $2", original, conversationID)
+		if readTitle(first) != original || readTitle(repository.newReplayProjector()) != "Next" {
+			t.Fatal("conversation projection lifetime did not match the replay")
+		}
+		reaction, err := repository.ProjectEventPayload(ctx, actor, EventRecord{SpaceID: DefaultSpaceID, Type: "reaction.added"},
+			map[string]any{"conversationId": "conv-events-beacon", "messageId": "msg-1"})
+		if err != nil || len(reaction["reactions"].([]any)) != 0 {
+			t.Fatalf("reaction returned from a different conversation, err=%v", err)
+		}
+	})
 
 	topicReplay, err := ownerServiceFor(repository).Replay(ctx, ReplayInput{ActorID: "usr_viewer", LastSeq: 3})
 	if err != nil {
@@ -203,7 +233,7 @@ func TestPGEventReplayVisibilityAndWindow(t *testing.T) {
 		`{"format":"duallane.message+json;v=1","blocks":[{"type":"text","text":123},{"type":"emote_collection","shareId":"forged","share":{"id":"forged","name":"must not leak"}}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := repository.publicMessagePayload(ctx, DefaultSpaceID, beaconConversation, "msg-1"); err == nil || result != nil {
+	if result, err := repository.publicMessagePayload(ctx, DefaultSpaceID, beaconConversation, "conv-events", "msg-1"); err == nil || result != nil {
 		t.Fatalf("invalid typed content used raw fallback: result=%#v err=%v", result, err)
 	}
 }

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { get as httpGet } from "node:http";
 
 const target = new URL(process.argv[2] || "http://127.0.0.1:8788");
 assert.equal(process.argv[3], "--synthetic-candidate", "explicit synthetic candidate opt-in is required");
@@ -17,6 +20,37 @@ async function request(path, status, options = {}) {
   assert.ok(response.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
   checks++;
   return response;
+}
+
+// Node's WebSocket omits the browser Origin. Verify that the proxy forwards
+// the caller's full authority, including a non-default port, without rewriting
+// Origin. The established connection carries no credentials or app frames.
+async function checkBrowserUpgrade(path, origin, expectedStatus, protocol) {
+  const status = await new Promise((resolve, reject) => {
+    const req = httpGet(new URL(path, target), {
+      agent: false,
+      signal: AbortSignal.timeout(5000),
+      headers: {
+        Origin: origin,
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+        ...(protocol ? { "Sec-WebSocket-Protocol": protocol } : {}),
+      },
+    });
+    req.once("error", reject);
+    req.once("response", (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    req.once("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.statusCode);
+    });
+  });
+  assert.equal(status, expectedStatus, "WebSocket browser origin status");
+  checks++;
 }
 
 assert.equal((await (await request("/api/health", 200)).json()).ok, true);
@@ -63,4 +97,14 @@ const created = await (await request("/api/p2p/rooms", 201, {
 })).json();
 assert.ok(typeof created.roomId === "string" && /^[A-Za-z0-9_-]+$/.test(created.roomId));
 await request(`/api/p2p/rooms/${created.roomId}`, 200);
+const sdk = JSON.parse(await readFile(new URL("../../packages/agent-sdk/package.json", import.meta.url), "utf8"));
+const defaultPortOrigin = `${target.protocol}//${target.hostname}`;
+for (const [path, protocol] of [
+  ["/ws/workspace"],
+  [`/ws/p2p/${created.roomId}`],
+  ["/ws/bot-gateway", `duallane-agent-sdk-${sdk.version}`],
+]) {
+  await checkBrowserUpgrade(path, target.origin, 101, protocol);
+  await checkBrowserUpgrade(path, defaultPortOrigin, 403, protocol);
+}
 process.stdout.write(`candidate gateway smoke: ${checks} checks PASS\n`);

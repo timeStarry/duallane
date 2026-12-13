@@ -95,6 +95,7 @@ const PREVIEW_COLLECTIONS: EmoteCollectionDTO[] = [
 ];
 
 let inflightLoad: Promise<void> | null = null;
+let sessionEpoch = 0;
 
 const EMOTE_TAB_ORDER_STORAGE_KEY = "duallane:v1:emote-tab-order";
 
@@ -175,6 +176,7 @@ export interface EmoteStoreState {
   toastMessage: string;
 
   showToast: (msg: string) => void;
+  resetSession: () => void;
   hydrateForPreview: () => void;
   loadEmoteState: (isPreviewMode?: boolean, force?: boolean) => Promise<void>;
   refreshLibrary: (isPreviewMode?: boolean) => Promise<void>;
@@ -285,7 +287,7 @@ function previewFavoriteEntry(emote: CustomEmoteDTO): EmoteLibraryDTO["entries"]
   return { type: "emote", id: emote.id, emote };
 }
 
-export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
+const emptyEmoteSession = {
   hydrated: false,
   loading: false,
   library: EMPTY_LIBRARY,
@@ -302,6 +304,17 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
   studioSelectedPackId: "",
 
   toastMessage: "",
+} satisfies Partial<EmoteStoreState>;
+
+export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
+  ...emptyEmoteSession,
+
+  resetSession: () => {
+    sessionEpoch++;
+    inflightLoad = null;
+    if (toastTimer) clearTimeout(toastTimer);
+    set(emptyEmoteSession);
+  },
 
   showToast: (msg) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -347,6 +360,7 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       apiV1.getEmoteLibrary().catch(() => EMPTY_LIBRARY),
     ])
       .then(([settingsRes, lib]) => {
+        if (inflightLoad !== run) return;
         const rawSettings = settingsRes?.settings || DEFAULT_SETTINGS;
         const enabledPackIds =
           Array.isArray(rawSettings.enabledPackIds) && rawSettings.enabledPackIds.length > 0
@@ -370,7 +384,7 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
         });
       })
       .finally(() => {
-        inflightLoad = null;
+        if (inflightLoad === run) inflightLoad = null;
       });
 
     inflightLoad = run;
@@ -380,7 +394,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
   refreshLibrary: async (isPreviewMode = false) => {
     if (isPreviewMode) return;
     try {
+      const epoch = sessionEpoch;
       const lib = await apiV1.getEmoteLibrary();
+      if (sessionEpoch !== epoch) return;
       set({
         hydrated: true,
         library: {
@@ -397,16 +413,17 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
   },
 
   updateSettingsPatch: async (patch, isPreviewMode = false) => {
+    const epoch = sessionEpoch;
     const prev = get().settings;
     set({ settings: { ...prev, ...patch } });
     if (isPreviewMode) return;
     try {
       const res = await apiV1.updateEmoteSettings(patch);
-      if (res.settings) {
+      if (epoch === sessionEpoch && res.settings) {
         set({ settings: { ...prev, ...res.settings } });
       }
     } catch {
-      set({ settings: prev });
+      if (epoch === sessionEpoch) set({ settings: prev });
     }
   },
 
@@ -455,10 +472,11 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       return { uploaded, failed };
     }
 
+    const epoch = sessionEpoch;
     let cursor = 0;
     await Promise.all(
       Array.from({ length: Math.min(3, files.length) }, async () => {
-        while (cursor < files.length) {
+        while (epoch === sessionEpoch && cursor < files.length) {
           const file = files[cursor++];
           try {
             const res = await apiV1.uploadCustomEmote(file, options);
@@ -469,8 +487,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
         }
       })
     );
+    if (epoch !== sessionEpoch) return { uploaded: [], failed: [] };
     await get().refreshLibrary(false);
-    return { uploaded, failed };
+    return epoch === sessionEpoch ? { uploaded, failed } : { uploaded: [], failed: [] };
   },
 
   createPackWithFiles: async (name, files, existingEmoteIds = [], isPreviewMode = false) => {
@@ -506,13 +525,16 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       return get().library.collections.find((c) => c.id === id) || created;
     }
 
+    const epoch = sessionEpoch;
     const res = await apiV1.createEmoteCollection(trimmed, existingEmoteIds);
+    if (epoch !== sessionEpoch) return null;
     const created = res.collection;
     if (files.length > 0 && created?.id) {
       await get().uploadStickers(files, { collectionId: created.id, addToLibrary: false }, false);
     } else {
       await get().refreshLibrary(false);
     }
+    if (epoch !== sessionEpoch) return null;
     set({ studioSelectedPackId: created.id });
     return get().library.collections.find((c) => c.id === created.id) || created;
   },
@@ -523,12 +545,16 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       get().showToast(targetCollectionId ? "已收入表情包" : "已收藏到我的贴纸");
       return item;
     }
+    const epoch = sessionEpoch;
     const res = await apiV1.favoriteMessageEmote(input);
+    if (epoch !== sessionEpoch) return null;
     const emote = res.emote;
     if (emote && targetCollectionId) {
       await apiV1.addEmotesToCollection(targetCollectionId, [emote.id]);
+      if (epoch !== sessionEpoch) return null;
     }
     await get().refreshLibrary(false);
+    if (epoch !== sessionEpoch) return null;
     get().showToast(targetCollectionId ? "已收藏并收入表情包" : "已收藏到我的贴纸");
     return emote || null;
   },
@@ -547,7 +573,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.renameEmoteCollection(collectionId, trimmed);
+    if (epoch !== sessionEpoch) return;
     await get().refreshLibrary(false);
   },
 
@@ -563,7 +591,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.deleteEmoteCollection(collectionId, disposition);
+    if (epoch !== sessionEpoch) return;
     if (get().studioSelectedPackId === collectionId) {
       set({ studioSelectedPackId: "" });
     }
@@ -589,7 +619,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.addEmotesToCollection(collectionId, emoteIds);
+    if (epoch !== sessionEpoch) return;
     await get().refreshLibrary(false);
   },
 
@@ -607,7 +639,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.removeEmoteFromCollection(collectionId, emoteId);
+    if (epoch !== sessionEpoch) return;
     await get().refreshLibrary(false);
   },
 
@@ -628,7 +662,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.renameCustomEmote(emoteId, trimmed);
+    if (epoch !== sessionEpoch) return;
     await get().refreshLibrary(false);
   },
 
@@ -645,7 +681,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     await apiV1.deleteCustomEmote(emoteId);
+    if (epoch !== sessionEpoch) return;
     await get().refreshLibrary(false);
   },
 
@@ -671,7 +709,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       }));
       return;
     }
+    const epoch = sessionEpoch;
     const res = await apiV1.updateEmoteCollectionSubscription(collectionId, enabled);
+    if (epoch !== sessionEpoch) return;
     if (res.library) {
       set({
         library: {
@@ -712,7 +752,9 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
         sharePath: `/workspace/emotes/shared/${shareId}`,
       };
     }
+    const epoch = sessionEpoch;
     const res = await apiV1.createEmoteCollectionShare(collectionId);
+    if (epoch !== sessionEpoch) return null;
     return res.share || null;
   },
 
@@ -745,13 +787,16 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       });
       return;
     }
+    const epoch = sessionEpoch;
     try {
       const res = await apiV1.getEmoteCollectionShare(cleaned);
+      if (epoch !== sessionEpoch || get().activeSharedPackId !== cleaned) return;
       set({
         sharedPackLoading: false,
         sharedPackDetail: res.share || null,
       });
     } catch (err) {
+      if (epoch !== sessionEpoch || get().activeSharedPackId !== cleaned) return;
       set({
         sharedPackLoading: false,
         sharedPackError: err instanceof Error ? err.message : "该表情包分享已失效或不存在",
@@ -782,8 +827,11 @@ export const useEmoteStore = create<EmoteStoreState>((set, get) => ({
       get().closeSharedPack();
       return true;
     }
+    const epoch = sessionEpoch;
     await apiV1.importEmoteCollectionShare(shareId, options);
+    if (epoch !== sessionEpoch) return false;
     await get().refreshLibrary(false);
+    if (epoch !== sessionEpoch) return false;
     get().showToast(
       options.asCollection ? "已添加整套表情包到表情栏" : "已添加选中贴纸到收藏"
     );

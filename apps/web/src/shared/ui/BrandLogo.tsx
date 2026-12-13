@@ -1,5 +1,4 @@
 import React, { useId } from "react";
-import { motion } from "motion/react";
 import { cn } from "@/shared/lib/cn";
 
 export type BrandLogoSize = "xs" | "sm" | "md" | "lg" | number;
@@ -73,7 +72,7 @@ export function BrandLogo({
       aria-hidden={withTile || !label ? true : undefined}
       role={!withTile && label ? "img" : undefined}
       aria-label={!withTile && label ? label : undefined}
-      className={cn("shrink-0 select-none", !withTile && className)}
+      className={cn("shrink-0 select-none", animated && "dl-brand-animated", !withTile && className)}
     >
       <defs>
         <clipPath id={clipBlueId}>
@@ -112,106 +111,48 @@ export function BrandLogo({
         )}
       </defs>
 
-      {animated ? (
-        <>
-          <motion.g
-            initial={{ opacity: 0.76, x: -4 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.38, ease: [0.16, 1, 0.3, 1] }}
-          >
-            <rect
-              x="44"
-              y="64"
-              width="114"
-              height="140"
-              rx="34"
-              transform={bluePaneTransform}
-              fill={fillBlue}
-              fillOpacity={monochrome ? 0.56 : undefined}
-              stroke={strokeSpec}
-              strokeWidth={strokeWidth}
-            />
-          </motion.g>
-          <motion.g
-            initial={{ opacity: 0.76, x: 4 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.38, delay: 0.03, ease: [0.16, 1, 0.3, 1] }}
-          >
-            <rect
-              x="98"
-              y="52"
-              width="114"
-              height="140"
-              rx="34"
-              transform={amberPaneTransform}
-              fill={fillAmber}
-              fillOpacity={monochrome ? 0.78 : 0.9}
-              stroke={strokeSpec}
-              strokeWidth={strokeWidth}
-            />
-          </motion.g>
-          <motion.g
-            clipPath={`url(#${clipBlueId})`}
-            initial={{ opacity: 0.5 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.42, delay: 0.05, ease: [0.16, 1, 0.3, 1] }}
-          >
-            <rect
-              x="98"
-              y="52"
-              width="114"
-              height="140"
-              rx="34"
-              transform={amberPaneTransform}
-              fill={fillLens}
-              stroke={monochrome || isSmallOptical ? "none" : "#FFFFFF"}
-              strokeOpacity={monochrome || isSmallOptical ? undefined : 0.7}
-              strokeWidth={monochrome || isSmallOptical ? 0 : 1.5}
-            />
-          </motion.g>
-        </>
-      ) : (
-        <>
-          <rect
-            x="44"
-            y="64"
-            width="114"
-            height="140"
-            rx="34"
-            transform={bluePaneTransform}
-            fill={fillBlue}
-            fillOpacity={monochrome ? 0.56 : undefined}
-            stroke={strokeSpec}
-            strokeWidth={strokeWidth}
-          />
-          <rect
-            x="98"
-            y="52"
-            width="114"
-            height="140"
-            rx="34"
-            transform={amberPaneTransform}
-            fill={fillAmber}
-            fillOpacity={monochrome ? 0.78 : 0.9}
-            stroke={strokeSpec}
-            strokeWidth={strokeWidth}
-          />
-          <g clipPath={`url(#${clipBlueId})`}>
-            <rect
-              x="98"
-              y="52"
-              width="114"
-              height="140"
-              rx="34"
-              transform={amberPaneTransform}
-              fill={fillLens}
-              stroke={monochrome || isSmallOptical ? "none" : "#FFFFFF"}
-              strokeOpacity={monochrome || isSmallOptical ? undefined : 0.7}
-              strokeWidth={monochrome || isSmallOptical ? 0 : 1.5}
-            />
-          </g>
-        </>
-      )}
+      <g className="dl-pane-left">
+        <rect
+          x="44"
+          y="64"
+          width="114"
+          height="140"
+          rx="34"
+          transform={bluePaneTransform}
+          fill={fillBlue}
+          fillOpacity={monochrome ? 0.56 : undefined}
+          stroke={strokeSpec}
+          strokeWidth={strokeWidth}
+        />
+      </g>
+      <g className="dl-pane-right">
+        <rect
+          x="98"
+          y="52"
+          width="114"
+          height="140"
+          rx="34"
+          transform={amberPaneTransform}
+          fill={fillAmber}
+          fillOpacity={monochrome ? 0.78 : 0.9}
+          stroke={strokeSpec}
+          strokeWidth={strokeWidth}
+        />
+      </g>
+      <g className="dl-pane-lens" clipPath={`url(#${clipBlueId})`}>
+        <rect
+          x="98"
+          y="52"
+          width="114"
+          height="140"
+          rx="34"
+          transform={amberPaneTransform}
+          fill={fillLens}
+          stroke={monochrome || isSmallOptical ? "none" : "#FFFFFF"}
+          strokeOpacity={monochrome || isSmallOptical ? undefined : 0.7}
+          strokeWidth={monochrome || isSmallOptical ? 0 : 1.5}
+        />
+      </g>
     </svg>
   );
 

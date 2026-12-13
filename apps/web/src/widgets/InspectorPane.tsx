@@ -12,25 +12,22 @@ import {
   Pencil,
   PinOff,
   RotateCcw,
-  SendHorizontal,
   Settings2,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import { useEmoteStore } from "@/entities/emote/store";
 import { useLaneStore, type LightboxItem } from "@/entities/lane/store";
 import { useWorkspaceStore } from "@/entities/workspace/store";
-import {
-  apiV1,
-  type ConversationNotificationLevel,
-  type SearchFileHit,
-} from "@/shared/lib/api-v1";
-import { renderChatMarkdown } from "@/shared/lib/chat-markdown";
+import type { ConversationNotificationLevel } from "@/shared/lib/api-v1";
+import { hiddenMediaSources } from "@/entities/workspace/message-recalls";
+import { useConversationMedia } from "@/entities/workspace/use-conversation-media";
+import { locateWorkspaceSource } from "./workspace-source";
+import { useThreadDiscussion } from "@/entities/workspace/use-thread-discussion";
 import { cn } from "@/shared/lib/cn";
 import { triggerBrowserDownload } from "@/shared/lib/download";
-import { safeInlineImageMime } from "@/shared/lib/p2p-lane";
+import { canPreviewWorkspaceImage, isPreviewableImageMimeType } from "@/workspace-image-files";
 import {
   Avatar,
   Button,
@@ -42,7 +39,7 @@ import {
   SegmentedControl,
   Switch,
 } from "@/shared/ui";
-import { MessageRichContent } from "@/widgets/EmoteSystem";
+import { ThreadDiscussion } from "./ThreadDiscussion";
 import { GroupBotRequests } from "@/widgets/GroupBotRequests";
 
 const GROUP_EMOJI_PRESETS = ["🚀", "💡", "🎨", "🛠️", "📌", "⚡", "🌿", "🎯"];
@@ -186,6 +183,7 @@ export function InspectorPane() {
     inspectorOpen,
     inspectorTab,
     inspectorThreadRootId,
+    inspectorReplyId,
     inspectorFile,
     closeInspector,
     openLightbox,
@@ -197,12 +195,9 @@ export function InspectorPane() {
     activeConversationId,
     conversations,
     pinnedConversationIds,
+    recalledMessageIds,
     messagesByConv,
     members,
-    threadsByRootId,
-    loadThread,
-    sendThreadReply,
-    jumpToMessage,
     togglePinMessage,
     togglePinConversation,
     setConversationNotificationLevel,
@@ -213,14 +208,14 @@ export function InspectorPane() {
     leaveGroup,
   } = useWorkspaceStore();
 
-  const [replyText, setReplyText] = useState("");
-  const [alsoSendToChannel, setAlsoSendToChannel] = useState(false);
-  const [sending, setSending] = useState(false);
+  const discussion = useThreadDiscussion(
+    inspectorOpen && inspectorTab === "thread" && activeLane === "workspace" ? inspectorThreadRootId : null, inspectorReplyId, activeConversationId,
+  );
 
   const [detailsSubTab, setDetailsSubTab] = useState<DetailsSubTab>("settings");
-  const [remoteFilesByConv, setRemoteFilesByConv] = useState<Record<string, SearchFileHit[]>>({});
-  const [remoteFilesHasMoreByConv, setRemoteFilesHasMoreByConv] = useState<Record<string, boolean>>({});
-  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false);
+  const media = useConversationMedia(
+    inspectorOpen && inspectorTab === "details" && detailsSubTab === "media" && !isPreviewMode ? activeConversationId : null,
+  );
 
   const [titleDraftByConv, setTitleDraftByConv] = useState<Record<string, string>>({});
   const [savingGroup, setSavingGroup] = useState(false);
@@ -235,64 +230,9 @@ export function InspectorPane() {
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (inspectorOpen && inspectorTab === "thread" && inspectorThreadRootId) {
-      void loadThread(inspectorThreadRootId).catch(() => {});
-    }
-  }, [inspectorOpen, inspectorTab, inspectorThreadRootId, loadThread]);
-
-  useEffect(() => {
-    if (
-      !inspectorOpen ||
-      inspectorTab !== "details" ||
-      detailsSubTab !== "media" ||
-      !activeConversationId ||
-      isPreviewMode
-    ) {
-      return;
-    }
-    let active = true;
-    const convId = activeConversationId;
-    void apiV1
-      .listConversationMedia(convId, "all", 40, 0)
-      .then((res) => {
-        if (!active) return;
-        setRemoteFilesByConv((prev) => ({ ...prev, [convId]: res.items || [] }));
-        setRemoteFilesHasMoreByConv((prev) => ({ ...prev, [convId]: Boolean(res.hasMore) }));
-      })
-      .catch(() => {
-        if (!active) return;
-        setRemoteFilesByConv((prev) => ({ ...prev, [convId]: prev[convId] || [] }));
-      });
-    return () => {
-      active = false;
-    };
-  }, [activeConversationId, detailsSubTab, inspectorOpen, inspectorTab, isPreviewMode]);
-
-  const handleLoadMoreMedia = async () => {
-    if (!activeConversationId || loadingMoreMedia) return;
-    const convId = activeConversationId;
-    const existing = remoteFilesByConv[convId] || [];
-    setLoadingMoreMedia(true);
-    try {
-      const res = await apiV1.listConversationMedia(convId, "all", 40, existing.length);
-      setRemoteFilesByConv((prev) => {
-        const cur = prev[convId] || [];
-        const seen = new Set(cur.map((f) => f.id));
-        return {
-          ...prev,
-          [convId]: [...cur, ...(res.items || []).filter((f) => !seen.has(f.id))],
-        };
-      });
-      setRemoteFilesHasMoreByConv((prev) => ({ ...prev, [convId]: Boolean(res.hasMore) }));
-    } finally {
-      setLoadingMoreMedia(false);
-    }
-  };
-
-  useEffect(() => {
     if (!inspectorOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented && !useLaneStore.getState().searchOpen && !useLaneStore.getState().lightboxOpen) {
         closeInspector();
       }
     };
@@ -302,27 +242,27 @@ export function InspectorPane() {
 
   const showPane = inspectorOpen && activeLane === "workspace";
   const activeConv = activeConversationId ? conversations[activeConversationId] : undefined;
-  const loadingRemoteFiles = Boolean(
-    !isPreviewMode && activeConv && remoteFilesByConv[activeConv.id] === undefined
-  );
   const messages = useMemo(
-    () => (activeConversationId ? messagesByConv[activeConversationId] || [] : []),
+    () => (activeConversationId ? messagesByConv[activeConversationId] || [] : []).filter((m) => !m.hiddenByCurrentUser),
     [activeConversationId, messagesByConv]
   );
 
-  // Deduplicated conversation media & files (loaded messages + /api/v1/search?scope=files)
+  // Merge the authorized gallery with recently received attachments.
   const { convImageItems, convFileItems } = useMemo(() => {
-    if (!activeConv) {
+    if (!activeConv || !inspectorOpen || inspectorTab !== "details" || detailsSubTab !== "media") {
       return { convImageItems: [] as LightboxItem[], convFileItems: [] as LightboxItem[] };
     }
     const mergedMap = new Map<string, LightboxItem>();
+    const removed = hiddenMediaSources(messagesByConv[activeConv.id] ?? []);
 
     // Reverse iterate messages so newest attachments come first
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i]!;
-      if (msg.recalledAt || !msg.attachments?.length) continue;
+      if (removed.has(msg.id) || !msg.attachments?.length ||
+          (msg.threadRootId && (removed.has(msg.threadRootId) || recalledMessageIds.has(msg.threadRootId)))) continue;
       for (const att of msg.attachments) {
-        if (!att.id || mergedMap.has(att.id)) continue;
+        const sourceId = att.sourceMessageId || msg.id;
+        if (!att.id || mergedMap.has(att.id) || removed.has(sourceId) || recalledMessageIds.has(sourceId)) continue;
         mergedMap.set(att.id, {
           id: att.id,
           url: att.url,
@@ -333,16 +273,17 @@ export function InspectorPane() {
           width: att.width,
           height: att.height,
           sourceMessageId: att.sourceMessageId || msg.id,
+          threadRootId: msg.threadRootId,
           conversationId: activeConv.id,
         });
       }
     }
 
-    const remoteHits = remoteFilesByConv[activeConv.id] || [];
-    for (const hit of remoteHits) {
-      if (!hit.id || mergedMap.has(hit.id)) continue;
+    for (const hit of media.items) {
+      if (!hit.id || mergedMap.has(hit.id) || (hit.sourceMessageId && removed.has(hit.sourceMessageId)) ||
+        (hit.threadRootId && removed.has(hit.threadRootId))) continue;
       const downloadUrl = `/api/workspace/files/${encodeURIComponent(hit.id)}/download`;
-      const previewUrl = hit.mimeType.startsWith("image/")
+      const previewUrl = isPreviewableImageMimeType(hit.mimeType)
         ? `/api/workspace/files/${encodeURIComponent(hit.id)}/preview`
         : downloadUrl;
       mergedMap.set(hit.id, {
@@ -355,6 +296,7 @@ export function InspectorPane() {
         width: hit.width,
         height: hit.height,
         sourceMessageId: hit.sourceMessageId,
+        threadRootId: hit.threadRootId,
         conversationId: activeConv.id,
       });
     }
@@ -362,14 +304,14 @@ export function InspectorPane() {
     const images: LightboxItem[] = [];
     const files: LightboxItem[] = [];
     for (const item of mergedMap.values()) {
-      if (safeInlineImageMime(item.mimeType) && Boolean(item.url)) {
+      if (canPreviewWorkspaceImage(item.mimeType, item.url)) {
         images.push(item);
       } else {
         files.push(item);
       }
     }
     return { convImageItems: images, convFileItems: files };
-  }, [activeConv, messages, remoteFilesByConv]);
+  }, [activeConv, messages, messagesByConv, media.items, recalledMessageIds, inspectorOpen, inspectorTab, detailsSubTab]);
 
   const convKey = activeConv?.id || "";
   const titleDraft = activeConv ? (titleDraftByConv[convKey] ?? activeConv.title) : "";
@@ -464,42 +406,22 @@ export function InspectorPane() {
     }
   };
 
-  const handleThreadSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inspectorThreadRootId || !replyText.trim()) return;
-    setSending(true);
-    try {
-      await sendThreadReply(inspectorThreadRootId, replyText.trim(), alsoSendToChannel);
-      setReplyText("");
-    } finally {
-      setSending(false);
-    }
-  };
-
   return (
-    <AnimatePresence initial={false}>
+    <React.Fragment key={activeConversationId}>
       {showPane && (
         <>
           {/* Subtle scrim only on narrow (< 1100px) screens where Inspector floats as an overlay drawer */}
-          <motion.div
+          <div
             key="inspector-scrim"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
             onClick={closeInspector}
-            className="hidden max-wide:block fixed inset-0 z-popover bg-backdrop/40 backdrop-blur-[2px]"
+            className="dl-disclosure hidden max-wide:block fixed inset-0 z-popover bg-backdrop/40 backdrop-blur-[2px]"
           />
 
-          <motion.aside
+          <aside
             key="inspector-pane"
             aria-label="对话右侧检查器"
             data-inspector-drawer="true"
-            initial={{ opacity: 0, x: 24 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: 24 }}
-            transition={{ type: "spring", stiffness: 420, damping: 36, mass: 0.85 }}
-            className="dl-glass-chrome flex h-full w-[340px] max-compact:w-[min(340px,88vw)] max-narrow:w-full shrink-0 flex-col border-l border-dl-border-hairline max-wide:fixed max-wide:right-0 max-wide:inset-y-0 max-wide:z-drawer max-wide:shadow-dialog"
+            className="dl-inspector-panel dl-glass-chrome flex h-full w-[340px] max-compact:w-[min(340px,88vw)] max-narrow:w-full shrink-0 flex-col border-l border-dl-border-hairline max-wide:fixed max-wide:right-0 max-wide:inset-y-0 max-wide:z-drawer max-wide:shadow-dialog"
           >
             <div className="flex items-center justify-between border-b border-dl-border-hairline px-4 py-3">
               <div className="flex items-center gap-2">
@@ -514,140 +436,25 @@ export function InspectorPane() {
                 )}
                 <h2 className="text-sm font-semibold text-dl-text-primary">
                   {inspectorTab === "thread"
-                    ? "话题线程"
+                    ? "话题讨论"
                     : inspectorTab === "file"
-                    ? "文件预览与溯源"
+                    ? "文件详情"
                     : activeConv?.kind === "group"
                     ? "群聊设置"
                     : "对话详情"}
                 </h2>
               </div>
-              <IconButton variant="ghost" size="sm" onClick={closeInspector} label="关闭检查器">
+              <IconButton variant="ghost" size="sm" className="max-compact:size-11" onClick={closeInspector} label="关闭检查器">
                 <X className="size-4" strokeWidth={1.85} />
               </IconButton>
             </div>
 
             {inspectorTab === "thread" && inspectorThreadRootId && (
-              <div className="flex flex-1 flex-col min-h-0">
-                <div className="dl-scroll flex-1 overflow-y-auto p-4 space-y-3">
-                  {(() => {
-                    const thread = threadsByRootId[inspectorThreadRootId];
-                    const localRoot = messages.find((m) => m.id === inspectorThreadRootId);
-                    const rootText =
-                      localRoot?.plainText ||
-                      thread?.threadTitle ||
-                      `消息 #${inspectorThreadRootId.slice(-6)}`;
-                    const replies = thread?.replies || [];
-                    return (
-                      <>
-                        <div className="dl-glass-elevated rounded-2xl border border-dl-border-hairline p-3.5">
-                          <div className="mb-1 flex items-center justify-between">
-                            <span className="text-[11px] font-semibold text-dl-lane-shared">
-                              {localRoot?.senderName ? `${localRoot.senderName} · 根消息` : "根消息"}
-                            </span>
-                          </div>
-                          <div className="min-w-0 max-w-full overflow-hidden text-[13px] leading-relaxed text-dl-text-primary whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                            {localRoot ? (
-                              <MessageRichContent msg={localRoot} />
-                            ) : (
-                              renderChatMarkdown(rootText, "workspace", `thr_root_${inspectorThreadRootId}`)
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 px-1">
-                          <span className="text-[11px] font-medium text-dl-text-secondary">
-                            {replies.length} 条线程回复
-                          </span>
-                          <div className="h-px flex-1 bg-dl-border-hairline" />
-                        </div>
-
-                        {replies.map((reply) => {
-                          const replyMember = members[reply.authorId];
-                          const authorName =
-                            replyMember?.displayName ||
-                            reply.authorName ||
-                            reply.authorId;
-                          const authorKind =
-                            replyMember?.role === "bot" || reply.authorId.startsWith("usr_bot_")
-                              ? "bot"
-                              : "human";
-                          return (
-                            <div
-                              key={reply.id}
-                              className="flex items-start gap-2.5 rounded-2xl border border-dl-border-hairline bg-dl-surface-subtle/55 p-3"
-                            >
-                              <Avatar
-                                name={authorName}
-                                src={replyMember?.avatarUrl}
-                                kind={authorKind}
-                                color={replyMember?.avatarColor}
-                                size="sm"
-                              />
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="truncate text-xs font-semibold text-dl-text-primary">
-                                    {authorName}
-                                  </span>
-                                  {reply.alsoSendToChannel && (
-                                    <span className="shrink-0 rounded-full bg-dl-lane-shared/12 px-1.5 py-0.5 text-[10px] font-medium text-dl-lane-shared">
-                                      已同步主对话
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="min-w-0 max-w-full overflow-hidden text-[13px] leading-relaxed text-dl-text-primary whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                                  {renderChatMarkdown(reply.plainText, "workspace", `thr_${reply.id}`)}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </>
-                    );
-                  })()}
-                </div>
-
-                <form
-                  onSubmit={handleThreadSubmit}
-                  className="border-t border-dl-border-hairline p-3 space-y-2.5 bg-dl-surface-subtle/30"
-                >
-                  <div className="flex items-center justify-between px-0.5 text-xs text-dl-text-secondary">
-                    <span>同时发送到主对话</span>
-                    <Switch
-                      label="同时发送到主对话"
-                      checked={alsoSendToChannel}
-                      onCheckedChange={setAlsoSendToChannel}
-                    />
-                  </div>
-                  <div className="dl-glass-pill flex items-end gap-2 rounded-xl border border-dl-border-hairline px-2.5 py-1.5">
-                    <textarea
-                      rows={1}
-                      value={replyText}
-                      onChange={(e) => setReplyText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                          e.preventDefault();
-                          if (replyText.trim() && !sending) {
-                            e.currentTarget.form?.requestSubmit();
-                          }
-                        }
-                      }}
-                      placeholder="在线程中回复… (Shift+Enter 换行)"
-                      aria-label="在线程中回复"
-                      className="min-w-0 max-h-28 flex-1 resize-none bg-transparent py-1 text-[13px] leading-snug text-dl-text-primary placeholder:text-dl-text-tertiary focus:outline-none"
-                    />
-                    <IconButton
-                      type="submit"
-                      size="sm"
-                      variant="primary"
-                      disabled={!replyText.trim() || sending}
-                      label="发送线程回复"
-                    >
-                      <SendHorizontal className="size-3.5" strokeWidth={2} />
-                    </IconButton>
-                  </div>
-                </form>
-              </div>
+              <ThreadDiscussion
+                key={inspectorThreadRootId}
+                root={messages.find((m) => m.id === inspectorThreadRootId)}
+                discussion={discussion} replyId={inspectorReplyId}
+              />
             )}
 
             {inspectorTab === "details" && activeConv && (
@@ -673,7 +480,13 @@ export function InspectorPane() {
 
                 {detailsSubTab === "media" ? (
                   <div className="dl-scroll flex-1 overflow-y-auto p-4 space-y-5">
-                    {loadingRemoteFiles &&
+                    {media.failed && (
+                      <p role="status" className="flex flex-wrap items-center justify-center gap-2 text-xs text-dl-text-secondary">
+                        文件列表加载失败
+                        <Button variant="ghost" className="min-h-11 text-dl-lane-shared" onClick={media.more}>重试</Button>
+                      </p>
+                    )}
+                    {media.loading &&
                       convImageItems.length === 0 &&
                       convFileItems.length === 0 && (
                         <div className="py-6 text-center text-xs text-dl-text-tertiary">
@@ -686,7 +499,7 @@ export function InspectorPane() {
                         <ImageIcon className="size-3.5 text-dl-lane-shared" strokeWidth={1.9} />
                         <span>聊天图片 ({convImageItems.length})</span>
                       </div>
-                      {convImageItems.length === 0 ? (
+                      {convImageItems.length === 0 ? media.loading || media.failed ? null : (
                         <div className="rounded-xl border border-dashed border-dl-border-hairline p-4 text-center text-xs text-dl-text-tertiary">
                           本会话暂无图片
                         </div>
@@ -721,7 +534,7 @@ export function InspectorPane() {
                         <FileText className="size-3.5 text-dl-lane-shared" strokeWidth={1.9} />
                         <span>共享文件 ({convFileItems.length})</span>
                       </div>
-                      {convFileItems.length === 0 ? (
+                      {convFileItems.length === 0 ? media.loading || media.failed ? null : (
                         <div className="rounded-xl border border-dashed border-dl-border-hairline p-4 text-center text-xs text-dl-text-tertiary">
                           本会话暂无文件附件
                         </div>
@@ -755,7 +568,7 @@ export function InspectorPane() {
                                     className="size-7 rounded-lg"
                                     label={`定位 ${file.fileName} 所在消息`}
                                     onClick={() =>
-                                      jumpToMessage(activeConv.id, file.sourceMessageId!)
+                                      locateWorkspaceSource(activeConv.id, file.sourceMessageId!, file.threadRootId)
                                     }
                                   >
                                     <LocateFixed className="size-3.5" strokeWidth={1.85} />
@@ -783,16 +596,16 @@ export function InspectorPane() {
                       )}
                     </div>
 
-                    {remoteFilesHasMoreByConv[activeConv.id] && (
+                    {media.hasMore && !media.failed && (
                       <Button
                         type="button"
                         variant="secondary"
                         size="sm"
                         className="w-full text-xs"
-                        disabled={loadingMoreMedia}
-                        onClick={() => void handleLoadMoreMedia()}
+                        disabled={media.loading}
+                        onClick={media.more}
                       >
-                        {loadingMoreMedia ? "正在加载更多…" : "加载更多历史图片与文件"}
+                        {media.loading ? "正在加载更多…" : "加载更多历史图片与文件"}
                       </Button>
                     )}
                   </div>
@@ -1005,7 +818,7 @@ export function InspectorPane() {
                                     size="sm"
                                     variant="ghost"
                                     className="h-6 gap-1 px-2 text-[11px]"
-                                    onClick={() => jumpToMessage(activeConv.id, id)}
+                                    onClick={() => locateWorkspaceSource(activeConv.id, id)}
                                   >
                                     <LocateFixed className="size-3" strokeWidth={1.8} />
                                     定位
@@ -1332,7 +1145,7 @@ export function InspectorPane() {
                     size="sm"
                     className="w-full gap-1.5"
                     onClick={() =>
-                      jumpToMessage(inspectorFile.conversationId!, inspectorFile.sourceMessageId!)
+                      locateWorkspaceSource(inspectorFile.conversationId!, inspectorFile.sourceMessageId!, inspectorFile.threadRootId)
                     }
                   >
                     <LocateFixed className="size-3.5" strokeWidth={1.9} />
@@ -1341,9 +1154,9 @@ export function InspectorPane() {
                 )}
               </div>
             )}
-          </motion.aside>
+          </aside>
         </>
       )}
-    </AnimatePresence>
+    </React.Fragment>
   );
 }

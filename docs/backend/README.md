@@ -41,6 +41,10 @@ throughout the transition.
 | [Evolution and migration](EVOLUTION.md) | Capability status, migration sequence, cutover rules, completion criteria, and future architecture changes |
 | [Backend agent guide](AGENT_GUIDE.md) | Minimal task intake, reading routes, edit rules, validation, and handoff for development agents |
 
+The [conversation continuity work item](work-items/2026-12-12-im-continuity.md)
+covers Workspace event replay, search visibility, file sources, pool usage
+and their PostgreSQL regression tests.
+
 ## Read By Task
 
 | Task | Required backend documents | Also read |

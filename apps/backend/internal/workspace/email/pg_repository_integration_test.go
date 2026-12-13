@@ -4,6 +4,7 @@ package email
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	platformmigrations "github.com/timestarry/duallane/apps/backend/internal/platform/migrations"
 	platformpostgres "github.com/timestarry/duallane/apps/backend/internal/platform/postgres"
@@ -103,6 +105,24 @@ func TestPGEmailPreferencesChallengesJobsAndCurrentEligibility(t *testing.T) {
 	if err != nil || preferences.Email == nil || *preferences.Email != "owner@example.test" || !preferences.EmailVerified {
 		t.Fatalf("initial preferences=%#v err=%v", preferences, err)
 	}
+	t.Run("merge a patch against locked current preferences", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := repository.BindTx(tx).EnsurePreferences(ctx, boundActor, now); err != nil {
+			t.Fatal(err)
+		}
+		// A second connection must not take a stale snapshot between the
+		// merge and write of a partial preferences update on another device.
+		var userID string
+		err = conn.QueryRow(ctx, "SELECT user_id FROM user_notification_preferences WHERE user_id = 'usr_owner' FOR UPDATE NOWAIT").Scan(&userID)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("preferences were not locked for the read/merge/write cycle: %v", err)
+		}
+	})
 	tested, err := service.TestSpaceSettings(ctx, TestSettingsInput{ActorID: "usr_owner", SMTPHost: "smtp.example.test", SMTPPort: 587, Encryption: "starttls", Username: "sender@example.test", Password: "pg-secret", FromAddress: "sender@example.test", FromName: "DualLane", Meta: auth.RequestMeta{RequestID: "email-pg-test", IPAddress: "198.51.100.9", UserAgent: "pg"}})
 	if err != nil || !tested.OK {
 		t.Fatalf("test settings=%#v err=%v", tested, err)
@@ -151,6 +171,39 @@ func TestPGEmailPreferencesChallengesJobsAndCurrentEligibility(t *testing.T) {
 	if _, err := service.UpdatePreferences(ctx, UpdatePreferencesInput{ActorID: "usr_recipient", Immediate: boolPtr(true), Digest: boolPtr(false)}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("mentions-only digest ignores forwarded personal mentions without hiding ordinary unread", func(t *testing.T) {
+		start := now.Add(time.Minute)
+		if _, err := conn.Exec(ctx, `INSERT INTO messages
+			(id, space_id, conversation_id, author_id, author_kind, kind, content_format, content_json, plain_text, forwarded_from_json, created_at)
+			SELECT id, 'spc_default', 'conv_email', 'usr_owner', 'human', 'user', 'duallane.message+json;v=1',
+				'{"blocks":[{"type":"mention","userId":"usr_recipient","label":"Member"}]}', '@Member', source, $1
+			FROM (VALUES ('mention-original', NULL), ('mention-copy', '{"sourceMessageId":"private-source"}')) AS x(id, source)`,
+			start); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := conn.Exec(ctx, `UPDATE conversation_members SET notification_level='all'
+				WHERE conversation_id='conv_email' AND user_id='usr_recipient'`); err != nil {
+				t.Error(err)
+			}
+		})
+		for _, tc := range []struct {
+			level string
+			count int
+		}{{"all", 2}, {"mentions", 1}, {"muted", 0}} {
+			if _, err := conn.Exec(ctx, `UPDATE conversation_members SET notification_level=$1
+				WHERE conversation_id='conv_email' AND user_id='usr_recipient'`, tc.level); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := service.eligibleUnreadMessages(ctx, "usr_recipient", start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != tc.count || (tc.level == "mentions" && rows[0].ID != "mention-original") {
+				t.Fatalf("digest with %s received %d messages, want %d", tc.level, len(rows), tc.count)
+			}
+		}
+	})
 	queued, err := service.ScheduleMessage(ctx, ScheduleInput{AuthorID: "usr_owner", ConversationID: "conv_email", MessageID: "msg_email_1", EventSeq: 7, ContentJSON: []byte(`{"blocks":[{"type":"text","text":"private body"}]}`), CreatedAt: now})
 	if err != nil || queued != 1 {
 		t.Fatalf("queued=%d err=%v", queued, err)

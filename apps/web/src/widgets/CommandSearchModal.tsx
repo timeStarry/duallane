@@ -1,676 +1,382 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, FileText, Hash, Search, ShieldCheck, User, X } from "lucide-react";
+import { rememberSearch, restoringSearch } from "@/entities/workspace/search-return";
+import { formatAttachmentSize } from "@/shared/lib/download";
+import { locateWorkspaceSource } from "./workspace-source";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { FileText, Hash, LockKeyhole, MessageSquare, MessagesSquare, Search, X } from "lucide-react";
 import { useLaneStore } from "@/entities/lane/store";
 import { useWorkspaceStore } from "@/entities/workspace/store";
-import { apiV1, type SearchResponse } from "@/shared/lib/api-v1";
+import { useWorkspaceSearch, type SearchKind, type SearchScope } from "@/entities/workspace/use-workspace-search";
+import { highlightMatch } from "@/shared/lib/highlight-match";
+import { localWorkspaceMatches } from "@/entities/workspace/search-preview";
 import {
-  Avatar,
-  Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  Input,
+  Avatar, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+  IconButton, Input, SegmentedControl,
 } from "@/shared/ui";
 
-type SearchScopeTab = "all" | "messages" | "files";
-const PAGE_SIZE = 20;
+const filters = [
+  { value: "all", label: "全部" },
+  { value: "messages", label: "消息" },
+  { value: "files", label: "文件" },
+] as const;
 
-function formatSearchTime(iso?: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const now = new Date();
-  const sameYear = d.getFullYear() === now.getFullYear();
-  const sameDay =
-    sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  if (sameDay) return `${hh}:${mm}`;
-  const mon = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return sameYear ? `${mon}-${day} ${hh}:${mm}` : `${d.getFullYear()}-${mon}-${day}`;
-}
-
-function renderHighlightedText(text: string, query: string): React.ReactNode {
-  const q = query.trim();
-  if (!q) return text;
-  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
-  if (parts.length <= 1) return text;
-  const lowerQ = q.toLowerCase();
-  return parts.map((part, idx) =>
-    part.toLowerCase() === lowerQ ? (
-      <mark
-        key={idx}
-        className="rounded bg-amber-300/40 px-0.5 text-inherit dark:bg-amber-400/30"
-      >
-        {part}
-      </mark>
-    ) : (
-      <React.Fragment key={idx}>{part}</React.Fragment>
-    )
-  );
+function formatSearchTime(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return "";
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) {
+    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return "昨天";
+  return date.toLocaleDateString("zh-CN", {
+    year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
+    month: "numeric", day: "numeric",
+  });
 }
 
 export function CommandSearchModal() {
-  const {
-    activeLane,
-    searchOpen,
-    searchConversationId,
-    setSearchOpen,
-    openSearchInConversation,
-    setActiveLane,
-    setMobileView,
-    openProfileModal,
-  } = useLaneStore();
-  const {
-    isPreviewMode,
-    authStatus,
-    currentUser,
-    members,
-    conversations,
-    conversationOrder,
-    activeConversationId,
-    messagesByConv,
-    selectConversation,
-    jumpToMessage,
-    p2pRoom,
-    p2pMessages,
-  } = useWorkspaceStore();
-
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<SearchScopeTab>("all");
-  const scopedConvId = searchConversationId;
-  const setScopedConvId = (id: string | null) => openSearchInConversation(id);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [results, setResults] = useState<SearchResponse>({ messages: [], files: [] });
-  const [hasMoreMessages, setHasMoreMessages] = useState(false);
-  const [hasMoreFiles, setHasMoreFiles] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const open = useLaneStore((s) => s.searchOpen);
+  const lane = useLaneStore((s) => s.activeLane);
+  const session = useWorkspaceStore((s) => lane === "p2p" ? s.p2pSessionEpoch : s.sessionEpoch);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (searchOpen) {
-          setSearchOpen(false);
-        } else {
-          openSearchInConversation(null);
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.isComposing || event.altKey || event.shiftKey) return;
+      const state = useLaneStore.getState();
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        state.setSearchOpen(!state.searchOpen);
+      } else if (key === "f") {
+        const active = useWorkspaceStore.getState();
+        if (state.activeLane === "p2p" && active.p2pRoom) {
+          event.preventDefault();
+          state.setSearchOpen(true);
+        } else if (state.activeLane === "workspace" && active.activeConversationId) {
+          event.preventDefault();
+          state.openSearchInConversation(active.activeConversationId);
         }
-        return;
-      }
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === "f" &&
-        activeLane === "workspace" &&
-        activeConversationId
-      ) {
-        e.preventDefault();
-        openSearchInConversation(activeConversationId);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeConversationId, activeLane, openSearchInConversation, searchOpen, setSearchOpen]);
+  }, []);
 
-  const searchLocally = useCallback(
-    (trimmed: string, targetConvId: string | null): SearchResponse => {
-      const q = trimmed.toLowerCase();
-      const msgHits: SearchResponse["messages"] = [];
-      const fileHits: SearchResponse["files"] = [];
-      for (const [convId, list] of Object.entries(messagesByConv || {})) {
-        if (targetConvId && convId !== targetConvId) continue;
-        if (!Array.isArray(list)) continue;
-        for (const m of list) {
-          if (m.recalledAt) continue;
-          if ((m.plainText || "").toLowerCase().includes(q)) {
-            msgHits.push({
-              id: m.id,
-              conversationId: convId,
-              authorId: m.senderId,
-              authorName: m.senderName,
-              plainText: m.plainText,
-              createdAt: m.createdAt,
-            });
-          }
-          for (const att of m.attachments || []) {
-            if ((att.fileName || "").toLowerCase().includes(q)) {
-              fileHits.push({
-                id: att.id,
-                fileName: att.fileName,
-                mimeType: att.mimeType,
-                byteSize: att.byteSize,
-                conversationId: convId,
-                sourceMessageId: m.id,
-                createdAt: m.createdAt,
-              });
-            }
-          }
-        }
-      }
-      return { messages: msgHits, files: fileHits };
-    },
-    [messagesByConv]
-  );
+  if (!open) return null;
+  // The two lanes never share a query, result set, or request lifetime.
+  return <SearchDialog key={lane + session} direct={lane === "p2p"} />;
+}
 
-  useEffect(() => {
-    if (!searchOpen) return;
-    const trimmed = query.trim();
-    if (!trimmed) return;
+function SearchDialog({ direct }: { direct: boolean }) {
+  const setOpen = useLaneStore((s) => s.setSearchOpen);
+  const setScopeId = useLaneStore((s) => s.openSearchInConversation);
+  const selectedId = useLaneStore((s) => s.searchConversationId);
+  const conversationId = direct ? null : selectedId;
+  const conversation = useWorkspaceStore((s) => conversationId ? s.conversations[conversationId] : null);
+  const activeChat = useWorkspaceStore((s) => direct ? null : s.activeConversationId);
+  const [origin] = useState(() => direct ? null : restoringSearch());
+  const [query, setQuery] = useState(origin?.query || "");
+  const [scope, setScope] = useState<SearchScope>(origin?.scope || "all");
+  const input = useRef<HTMLInputElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const term = query.trim();
 
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      if (isPreviewMode || authStatus !== "authenticated") {
-        setResults(searchLocally(trimmed, scopedConvId));
-        setHasMoreMessages(false);
-        setHasMoreFiles(false);
-        return;
-      }
-      setLoading(true);
-      void apiV1
-        .search(trimmed, scope, {
-          conversationId: scopedConvId || undefined,
-          limit: PAGE_SIZE,
-          offset: 0,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          const msgs = Array.isArray(res?.messages) ? res.messages : [];
-          const files = Array.isArray(res?.files) ? res.files : [];
-          setResults({ messages: msgs, files });
-          setHasMoreMessages(msgs.length >= PAGE_SIZE);
-          setHasMoreFiles(files.length >= PAGE_SIZE);
-          setActiveIndex(0);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setResults(searchLocally(trimmed, scopedConvId));
-          setHasMoreMessages(false);
-          setHasMoreFiles(false);
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, 150);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [authStatus, isPreviewMode, query, scope, scopedConvId, searchLocally, searchOpen]);
-
-  const handleLoadMore = async (kind: "messages" | "files") => {
-    const trimmed = query.trim();
-    if (!trimmed || loadingMore) return;
-    const offset = kind === "messages" ? results.messages.length : results.files.length;
-    setLoadingMore(true);
-    try {
-      const res = await apiV1.search(trimmed, kind, {
-        conversationId: scopedConvId || undefined,
-        limit: PAGE_SIZE,
-        offset,
-      });
-      if (kind === "messages") {
-        const next = Array.isArray(res?.messages) ? res.messages : [];
-        setResults((prev) => {
-          const seen = new Set(prev.messages.map((m) => m.id));
-          return {
-            ...prev,
-            messages: [...prev.messages, ...next.filter((m) => !seen.has(m.id))],
-          };
-        });
-        setHasMoreMessages(next.length >= PAGE_SIZE);
-      } else {
-        const next = Array.isArray(res?.files) ? res.files : [];
-        setResults((prev) => {
-          const seen = new Set(prev.files.map((f) => f.id));
-          return {
-            ...prev,
-            files: [...prev.files, ...next.filter((f) => !seen.has(f.id))],
-          };
-        });
-        setHasMoreFiles(next.length >= PAGE_SIZE);
-      }
-    } finally {
-      setLoadingMore(false);
+  function navigate(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || (target !== input.current && !target.hasAttribute("data-search-hit"))) return;
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-search-hit]:enabled"));
+    if (!items.length) return;
+    if (event.key === "Enter" && target === input.current) {
+      event.preventDefault();
+      items[0].click();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const index = items.findIndex((item) => item === target);
+      const next = index < 0 ? (event.key === "ArrowDown" ? 0 : items.length - 1)
+        : index + (event.key === "ArrowDown" ? 1 : -1);
+      (items[next] ?? input.current)?.focus();
     }
-  };
+  }
 
-  // Instant local Contacts & Conversations hits (only when not scoped to a single conversation)
-  const { contactHits, conversationHits } = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q || scopedConvId || scope !== "all") {
-      return { contactHits: [], conversationHits: [] };
-    }
-    const contacts = Object.values(members)
-      .filter((m) => m.id !== currentUser?.id)
-      .filter(
-        (m) =>
-          (m.displayName || "").toLowerCase().includes(q) ||
-          (m.remark || "").toLowerCase().includes(q) ||
-          (m.nickname || "").toLowerCase().includes(q) ||
-          (m.handle || "").toLowerCase().includes(q)
-      )
-      .slice(0, 6);
-    const convs = conversationOrder
-      .map((id) => conversations[id])
-      .filter((c): c is NonNullable<typeof c> => Boolean(c && c.kind === "group"))
-      .filter((c) => c.title.toLowerCase().includes(q))
-      .slice(0, 5);
-    return { contactHits: contacts, conversationHits: convs };
-  }, [conversationOrder, conversations, currentUser?.id, members, query, scope, scopedConvId]);
-
-  const p2pHits = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q || scopedConvId || !Array.isArray(p2pMessages)) return [];
-    return p2pMessages.filter(
-      (m) =>
-        (m.text || "").toLowerCase().includes(q) ||
-        (m.attachment?.fileName || "").toLowerCase().includes(q)
-    );
-  }, [p2pMessages, query, scopedConvId]);
-
-  const messageHits = useMemo(
-    () => (Array.isArray(results?.messages) ? results.messages : []),
-    [results]
-  );
-  const fileHits = useMemo(
-    () => (Array.isArray(results?.files) ? results.files : []),
-    [results]
-  );
-
-  // Flat list of navigable actions for keyboard ArrowUp/Down + Enter
-  const flatActions = useMemo(() => {
-    const list: Array<{ id: string; run: () => void }> = [];
-    for (const c of contactHits) {
-      list.push({
-        id: `contact-${c.id}`,
-        run: () => {
-          setSearchOpen(false);
-          openProfileModal(c.id);
-        },
-      });
-    }
-    for (const conv of conversationHits) {
-      list.push({
-        id: `conv-${conv.id}`,
-        run: () => {
-          setActiveLane("workspace");
-          setMobileView("chat");
-          selectConversation(conv.id);
-          setSearchOpen(false);
-        },
-      });
-    }
-    for (const hit of messageHits) {
-      list.push({
-        id: `msg-${hit.id}`,
-        run: () => {
-          setActiveLane("workspace");
-          setMobileView("chat");
-          jumpToMessage(hit.conversationId, hit.id);
-          setSearchOpen(false);
-        },
-      });
-    }
-    for (const att of fileHits) {
-      if (att.conversationId && att.sourceMessageId) {
-        list.push({
-          id: `file-${att.id}`,
-          run: () => {
-            setActiveLane("workspace");
-            setMobileView("chat");
-            jumpToMessage(att.conversationId!, att.sourceMessageId!);
-            setSearchOpen(false);
-          },
-        });
-      }
-    }
-    return list;
-  }, [
-    contactHits,
-    conversationHits,
-    fileHits,
-    jumpToMessage,
-    messageHits,
-    openProfileModal,
-    selectConversation,
-    setActiveLane,
-    setMobileView,
-    setSearchOpen,
-  ]);
-
-  const activeItemId = flatActions[activeIndex]?.id;
-  const scopedConv = scopedConvId ? conversations[scopedConvId] : undefined;
-
+  const description = direct ? "仅在本机查找当前房间的消息和文件名"
+    : conversationId ? "在当前会话中查找消息或文件名"
+    : scope === "files" ? "按文件名查找共享空间中的文件"
+    : scope === "messages" ? "在共享空间中查找消息" : "在共享空间中查找联系人、群聊、消息或文件名";
   return (
-    <Dialog open={searchOpen} onOpenChange={setSearchOpen}>
-      <DialogContent size="lg">
-        <DialogHeader>
-          <div className="flex items-center justify-between gap-2 pr-8 max-narrow:pr-4">
-            <DialogTitle className="flex items-center gap-2">
-              <Search className="size-4 shrink-0 text-dl-lane-shared" strokeWidth={2} />
-              <span>{scopedConv ? `搜索「${scopedConv.title}」` : "全局搜索"}</span>
+    <Dialog open onOpenChange={setOpen}>
+      <DialogContent size="md" showCloseButton={false}
+        className="h-[min(580px,calc(100dvh-32px))] w-[min(660px,calc(100vw-24px))] gap-0 max-compact:h-[calc(100dvh-16px)]"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          if (!origin) input.current?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+          // A successful jump gives the next Enter press a way back to the
+          // same result. Esc still returns to the control that opened search.
+          const back = direct ? null : document.querySelector<HTMLButtonElement>("[data-search-return]");
+          (back ?? opener.current)?.focus({ preventScroll: true });
+        }}
+        onKeyDown={navigate}>
+        <DialogHeader className="shrink-0 gap-2 px-5 pt-3 pb-3 pr-5 max-narrow:px-3 max-narrow:pt-1">
+          <div className="flex items-center gap-2">
+            {direct ? <LockKeyhole className="size-4 shrink-0 text-direct" /> : <Search className="size-4 shrink-0 text-shared" />}
+            <DialogTitle className="min-w-0 flex-1 truncate tracking-normal">
+              {direct ? "查找直连消息" : conversationId ? "搜索本会话" : "全局搜索"}
             </DialogTitle>
-            <div className="flex items-center gap-1.5 max-narrow:hidden">
-              <kbd className="dl-kbd">↑↓</kbd>
-              <kbd className="dl-kbd">↵</kbd>
-              <kbd className="dl-kbd">ESC</kbd>
+            <div className="flex items-center gap-1.5 max-compact:hidden" aria-hidden="true">
+              <kbd className="dl-kbd">↑↓</kbd><kbd className="dl-kbd">↵</kbd><kbd className="dl-kbd">ESC</kbd>
             </div>
+            <IconButton label="关闭搜索" size="lg" onClick={() => setOpen(false)}><X className="size-5" /></IconButton>
           </div>
-          <DialogDescription className="sr-only">搜索联系人、群聊、消息与附件</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-3 p-6 max-narrow:p-3.5 pt-3">
-          <div className="space-y-2">
-            <Input
-              autoFocus
-              value={query}
-              onChange={(e) => {
-                const val = e.target.value;
-                setQuery(val);
-                if (!val.trim()) setResults({ messages: [], files: [] });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown" && flatActions.length > 0) {
-                  e.preventDefault();
-                  setActiveIndex((prev) => (prev + 1) % flatActions.length);
-                } else if (e.key === "ArrowUp" && flatActions.length > 0) {
-                  e.preventDefault();
-                  setActiveIndex((prev) => (prev - 1 + flatActions.length) % flatActions.length);
-                } else if (e.key === "Enter" && flatActions[activeIndex]) {
-                  e.preventDefault();
-                  flatActions[activeIndex].run();
-                }
-              }}
-              placeholder={
-                scopedConv
-                  ? `在「${scopedConv.title}」中搜索消息或文件…`
-                  : "输入关键词、文件名或指令…"
-              }
-              aria-label="全局搜索关键词"
-            />
-
-            {/* Scope tabs + In-chat scope toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    { id: "all", label: "全部" },
-                    { id: "messages", label: "消息" },
-                    { id: "files", label: "文件" },
-                  ] as const
-                ).map((tab) => (
-                  <Button
-                    key={tab.id}
-                    type="button"
-                    variant={scope === tab.id ? "secondary" : "ghost"}
-                    size="sm"
-                    className="h-7 px-2.5 text-xs"
-                    onClick={() => setScope(tab.id)}
-                  >
-                    {tab.label}
-                  </Button>
-                ))}
-              </div>
-
-              {scopedConv ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 gap-1 rounded-full bg-dl-lane-shared/10 px-2.5 text-xs text-dl-lane-shared"
-                  onClick={() => setScopedConvId(null)}
-                >
-                  <span className="max-w-36 truncate">仅：{scopedConv.title}</span>
-                  <X className="size-3" />
+          <DialogDescription className="sr-only">{description}</DialogDescription>
+          <div className="relative">
+            <Input ref={input} value={query} className="h-11 pr-11" autoComplete="off" spellCheck={false}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={direct || conversationId ? "搜索消息或文件名…" : "输入关键词、文件名或指令…"}
+              aria-label={direct ? "查找直连消息" : conversationId ? "搜索本会话关键词" : "全局搜索关键词"} />
+            {query && <IconButton size="lg" label="清空搜索" className="absolute top-0 right-0"
+              onClick={() => { setQuery(""); input.current?.focus(); }}><X className="size-4" /></IconButton>}
+          </div>
+          {direct ? (
+            <span aria-hidden="true" className="flex items-center gap-1.5 text-xs text-direct"><LockKeyhole className="size-3.5" />{description}</span>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <SegmentedControl label="结果类型" className="shrink-0 flex-nowrap [&_button]:h-11 [&_button]:min-w-11 [&_button]:px-2"
+                value={scope} onValueChange={setScope} options={filters} />
+              {conversationId ? (
+                <Button variant="ghost" size="lg" className="min-w-0 gap-1 px-2 text-[13px] text-shared"
+                  aria-label={"取消限定会话 " + (conversation?.title ?? "")} onClick={() => setScopeId(null)}>
+                  <span className="truncate">{conversation?.title || "当前会话"}</span><X className="size-3.5 shrink-0" />
                 </Button>
-              ) : activeConversationId && conversations[activeConversationId] ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2.5 text-xs text-dl-text-tertiary hover:text-dl-text-primary"
-                  onClick={() => setScopedConvId(activeConversationId)}
-                >
-                  限定当前会话
-                </Button>
+              ) : activeChat ? (
+                <Button variant="ghost" size="lg" className="px-1 text-[13px] text-shared"
+                  onClick={() => setScopeId(activeChat)}>限定当前会话</Button>
               ) : null}
             </div>
-          </div>
-
-          {loading && <div className="text-xs text-dl-text-tertiary">正在搜索…</div>}
-
-          <div className="dl-scroll max-h-96 overflow-y-auto space-y-4">
-            {contactHits.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[11px] font-semibold text-dl-text-tertiary">
-                  联系人 ({contactHits.length})
-                </div>
-                {contactHits.map((m) => (
-                  <Button
-                    key={m.id}
-                    variant={activeItemId === `contact-${m.id}` ? "secondary" : "ghost"}
-                    className="w-full h-auto justify-between rounded-xl px-3 py-2 text-left"
-                    onClick={() => {
-                      setSearchOpen(false);
-                      openProfileModal(m.id);
-                    }}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      <Avatar
-                        name={m.displayName}
-                        src={m.avatarUrl}
-                        color={m.avatarColor}
-                        kind={m.role === "bot" ? "bot" : "human"}
-                        size="sm"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-dl-text-primary">
-                          {renderHighlightedText(m.displayName, query)}
-                        </div>
-                        {m.handle && (
-                          <div className="truncate text-[11px] text-dl-text-tertiary">
-                            @{renderHighlightedText(m.handle, query)}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-dl-text-tertiary shrink-0 ml-2">
-                      <User className="size-3" />
-                      名片
-                    </span>
-                  </Button>
-                ))}
-              </div>
-            )}
-
-            {conversationHits.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[11px] font-semibold text-dl-text-tertiary">
-                  群聊 ({conversationHits.length})
-                </div>
-                {conversationHits.map((conv) => (
-                  <Button
-                    key={conv.id}
-                    variant={activeItemId === `conv-${conv.id}` ? "secondary" : "ghost"}
-                    className="w-full h-auto justify-between rounded-xl px-3 py-2 text-left"
-                    onClick={() => {
-                      setActiveLane("workspace");
-                      setMobileView("chat");
-                      selectConversation(conv.id);
-                      setSearchOpen(false);
-                    }}
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <Hash className="size-4 shrink-0 text-dl-lane-shared" />
-                      <span className="truncate text-sm font-medium text-dl-text-primary">
-                        {renderHighlightedText(conv.title, query)}
-                      </span>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-dl-text-tertiary shrink-0 ml-2">
-                      打开
-                      <ArrowUpRight className="size-3" strokeWidth={2} />
-                    </span>
-                  </Button>
-                ))}
-              </div>
-            )}
-
-            {p2pHits.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-dl-lane-direct">
-                  私密直连内存消息 ({p2pHits.length})
-                </div>
-                {p2pHits.map((hit) => (
-                  <Button
-                    key={hit.id}
-                    variant="ghost"
-                    className="w-full h-auto justify-between rounded-xl px-3 py-2.5 text-left"
-                    onClick={() => {
-                      setActiveLane("p2p");
-                      setMobileView("chat");
-                      setSearchOpen(false);
-                    }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1 text-xs font-semibold text-dl-lane-direct">
-                        <ShieldCheck className="size-3" strokeWidth={2} />
-                        {p2pRoom ? `房间 #${p2pRoom.roomId}` : "私密直连"} · {hit.senderName}
-                      </div>
-                      <div className="truncate text-sm text-dl-text-primary">
-                        {renderHighlightedText(hit.text, query)}
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-dl-text-tertiary shrink-0 ml-2">
-                      查看
-                      <ArrowUpRight className="size-3" strokeWidth={2} />
-                    </span>
-                  </Button>
-                ))}
-              </div>
-            )}
-
-            {messageHits.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-dl-text-tertiary">
-                  消息 ({messageHits.length})
-                </div>
-                {messageHits.map((hit) => (
-                  <Button
-                    key={hit.id}
-                    variant={activeItemId === `msg-${hit.id}` ? "secondary" : "ghost"}
-                    className="w-full h-auto justify-between rounded-xl px-3 py-2.5 text-left"
-                    onClick={() => {
-                      setActiveLane("workspace");
-                      setMobileView("chat");
-                      jumpToMessage(hit.conversationId, hit.id);
-                      setSearchOpen(false);
-                    }}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="truncate font-semibold text-dl-lane-shared">
-                          {conversations[hit.conversationId]?.title || hit.conversationId} ·{" "}
-                          {hit.authorName || hit.authorId}
-                        </span>
-                        <span className="shrink-0 text-[10px] text-dl-text-tertiary tabular-nums">
-                          {formatSearchTime(hit.createdAt)}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 truncate text-sm text-dl-text-primary">
-                        {renderHighlightedText(hit.plainText, query)}
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-dl-text-tertiary shrink-0 ml-2">
-                      跳转
-                      <ArrowUpRight className="size-3" strokeWidth={2} />
-                    </span>
-                  </Button>
-                ))}
-                {hasMoreMessages && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="w-full text-xs text-dl-lane-shared"
-                    disabled={loadingMore}
-                    onClick={() => void handleLoadMore("messages")}
-                  >
-                    {loadingMore ? "加载中…" : "加载更多消息"}
-                  </Button>
-                )}
-              </div>
-            )}
-
-            {fileHits.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-dl-text-tertiary">
-                  文件与媒体 ({fileHits.length})
-                </div>
-                {fileHits.map((att) => (
-                  <Button
-                    key={att.id}
-                    variant={activeItemId === `file-${att.id}` ? "secondary" : "ghost"}
-                    className="w-full h-auto justify-between rounded-xl px-3 py-2.5 text-left"
-                    disabled={!att.conversationId || !att.sourceMessageId}
-                    onClick={() => {
-                      if (att.conversationId && att.sourceMessageId) {
-                        setActiveLane("workspace");
-                        setMobileView("chat");
-                        jumpToMessage(att.conversationId, att.sourceMessageId);
-                        setSearchOpen(false);
-                      }
-                    }}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      <FileText className="size-4 shrink-0 text-dl-lane-shared" strokeWidth={1.8} />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-dl-text-primary">
-                          {renderHighlightedText(att.fileName, query)}
-                        </div>
-                        <div className="text-[11px] text-dl-text-tertiary">
-                          {att.mimeType} · {formatSearchTime(att.createdAt)}
-                        </div>
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-dl-text-tertiary shrink-0 ml-2">
-                      {att.sourceMessageId ? "定位原消息" : "无来源"}
-                      {att.sourceMessageId && <ArrowUpRight className="size-3" strokeWidth={2} />}
-                    </span>
-                  </Button>
-                ))}
-                {hasMoreFiles && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="w-full text-xs text-dl-lane-shared"
-                    disabled={loadingMore}
-                    onClick={() => void handleLoadMore("files")}
-                  >
-                    {loadingMore ? "加载中…" : "加载更多文件"}
-                  </Button>
-                )}
-              </div>
-            )}
-
-            {!loading &&
-              query.trim() &&
-              contactHits.length === 0 &&
-              conversationHits.length === 0 &&
-              p2pHits.length === 0 &&
-              messageHits.length === 0 &&
-              fileHits.length === 0 && (
-                <div className="py-8 text-center text-xs text-dl-text-tertiary">
-                  没有找到匹配的结果
-                </div>
-              )}
-          </div>
-        </div>
+          )}
+        </DialogHeader>
+        {conversationId && !conversation ? <p className="dl-search-status" role="status">当前会话不可用</p>
+          : !term ? <p className="dl-search-status" role="status">{direct ? "输入关键词查找直连消息" : description}</p>
+          : direct ? <DirectMatches key={term} query={term} />
+          : <WorkspaceMatches key={JSON.stringify([term, scope, conversationId])} query={term} scope={scope} conversationId={conversationId} />}
       </DialogContent>
     </Dialog>
+  );
+}
+
+const directPageSize = 30;
+
+function DirectMatches({ query }: { query: string }) {
+  const room = useWorkspaceStore((s) => s.p2pRoom);
+  const messages = useWorkspaceStore((s) => s.p2pMessages);
+  const epoch = useWorkspaceStore((s) => s.p2pSessionEpoch);
+  const list = useRef<HTMLDivElement>(null);
+  const [limit, setLimit] = useState(directPageSize);
+  const term = query.toLowerCase();
+  const matches = useMemo(() => messages.filter((msg) =>
+    msg.text.toLowerCase().includes(term) || msg.attachment?.fileName.toLowerCase().includes(term)
+  ).reverse(), [messages, term]);
+
+  useEffect(() => {
+    if (limit === directPageSize) return;
+    // The last page removes the “more” button. Keep keyboard navigation
+    // at the first newly revealed hit, even when that control disappears.
+    list.current?.querySelectorAll<HTMLButtonElement>("[data-search-hit]")[limit - directPageSize]?.focus();
+  }, [limit]);
+
+  if (!room || !matches.length) {
+    return <p className="dl-search-status" role="status">{room ? "当前房间中没有找到匹配的内容" : "当前没有进行中的直连"}</p>;
+  }
+
+  return (
+    <div ref={list} className="dl-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+      <p className="dl-search-heading" role="status">找到 {matches.length} 条结果</p>
+      {matches.slice(0, limit).map((msg) => (
+        <Button key={msg.id} variant="ghost" data-search-hit className="dl-search-row" onClick={() => {
+          if (useWorkspaceStore.getState().p2pSessionEpoch !== epoch) return;
+          const lane = useLaneStore.getState();
+          lane.setMobileView("chat");
+          lane.setSearchOpen(false);
+          useLaneStore.setState({ directMatch: { epoch, messageId: msg.id } });
+        }}>
+          <span className="dl-search-symbol bg-direct-soft text-direct">
+            {msg.attachment ? <FileText className="size-4" /> : <MessageSquare className="size-4" />}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-2">
+              <span className="flex-1 truncate font-semibold text-direct">{msg.isOwn ? "我" : "对方"}</span>
+              <time className="shrink-0 text-xs tabular-nums text-muted">{formatSearchTime(msg.createdAt)}</time>
+            </span>
+            <span className="mt-1 line-clamp-2 wrap-anywhere text-text [&_mark]:bg-direct-soft">
+              {highlightMatch(msg.attachment?.fileName.toLowerCase().includes(term) ? msg.attachment.fileName : msg.text, query, true)}
+            </span>
+          </span>
+        </Button>
+      ))}
+      {matches.length > limit && (
+        <Button variant="ghost" className="min-h-11 w-full text-[13px] text-direct" onClick={() => setLimit((count) => count + directPageSize)}>
+          查看更多
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function WorkspaceMatches({ query, scope, conversationId }: {
+  query: string;
+  scope: SearchScope;
+  conversationId: string | null;
+}) {
+  const preview = useWorkspaceStore((s) => s.isPreviewMode);
+  const local = useWorkspaceStore((s) => s.isPreviewMode ? s.messagesByConv : null);
+  const members = useWorkspaceStore((s) => s.members);
+  const currentUser = useWorkspaceStore((s) => s.currentUser);
+  const conversations = useWorkspaceStore((s) => s.conversations);
+  const order = useWorkspaceStore((s) => s.conversationOrder);
+  const { list, capture, matches: remote, status: requestStatus, retry, failed, pending, hasMore, loadMore } =
+    useWorkspaceSearch(query, scope, conversationId, preview);
+  const results = local ? localWorkspaceMatches(local, query, scope, conversationId) : remote;
+  const visibleRoom = (id: string) => (!conversationId || id === conversationId) && Object.hasOwn(conversations, id);
+  const matches = {
+    messages: results.messages.filter((m) => visibleRoom(m.conversationId)),
+    files: results.files.filter((f) => f.conversationId ? visibleRoom(f.conversationId) : !conversationId),
+  };
+  // The server offset counts raw rows. A full page can disappear after recalls.
+  const showMessages = scope !== "files" && (matches.messages.length > 0 || hasMore.messages);
+  const showFiles = scope !== "messages" && (matches.files.length > 0 || hasMore.files);
+  const status = preview ? "ready" : requestStatus;
+  const term = query.toLowerCase();
+  const global = !conversationId && scope === "all";
+  const contacts = global ? Object.values(members).filter((member) => member.id !== currentUser?.id &&
+    [member.displayName, member.remark, member.nickname, member.handle]
+      .some((name) => name?.toLowerCase().includes(term))).slice(0, 6) : [];
+  const groups = global ? order.map((id) => conversations[id]).filter((c) =>
+    c?.kind === "group" && c.title.toLowerCase().includes(term)).slice(0, 5) : [];
+
+  function openHit(row: HTMLButtonElement, room: string, messageId: string, rootId?: string) {
+    const point = capture(row);
+    useLaneStore.getState().setSearchOpen(false);
+    locateWorkspaceSource(room, messageId, rootId);
+    if (point) rememberSearch(point, room, rootId || messageId);
+  }
+
+  function openConversation(id: string) {
+    const lane = useLaneStore.getState();
+    lane.setSearchOpen(false);
+    lane.closeInspector();
+    lane.setMobileView("chat");
+    useWorkspaceStore.getState().selectConversation(id);
+  }
+
+  function more(kind: SearchKind) {
+    if (!hasMore[kind]) return null;
+    const label = kind === "messages" ? "消息" : "文件";
+    return (
+      <Button variant="ghost" size="lg" disabled={!!pending}
+        className="w-full text-[13px] text-shared" onClick={() => void loadMore(kind)}>
+        {pending === kind ? "正在加载…" : failed === kind ? "重试加载" + label : "加载更多" + label}
+      </Button>
+    );
+  }
+
+  return (
+    <div ref={list} className="dl-scroll relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
+      {contacts.length > 0 && (
+        <section>
+          <h3 className="dl-search-heading">联系人</h3>
+          {contacts.map((member) => (
+            <Button key={member.id} variant="ghost" data-search-hit className="dl-search-row" onClick={() => {
+              const lane = useLaneStore.getState();
+              lane.setSearchOpen(false);
+              lane.openProfileModal(member.id);
+            }}>
+              <Avatar name={member.displayName} src={member.avatarUrl} color={member.avatarColor}
+                kind={member.role === "bot" ? "bot" : "human"} size="sm" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium">{highlightMatch(member.displayName, query)}</span>
+                {member.handle && <span className="block truncate text-xs text-muted">@{highlightMatch(member.handle, query)}</span>}
+              </span>
+              <span className="text-xs text-muted">名片</span>
+            </Button>
+          ))}
+        </section>
+      )}
+      {groups.length > 0 && (
+        <section>
+          <h3 className="dl-search-heading">群聊</h3>
+          {groups.map((group) => (
+            <Button key={group.id} variant="ghost" data-search-hit className="dl-search-row" onClick={() => openConversation(group.id)}>
+              <span className="dl-search-symbol"><Hash className="size-4" /></span>
+              <span className="min-w-0 truncate font-medium">{highlightMatch(group.title, query)}</span>
+            </Button>
+          ))}
+        </section>
+      )}
+      {showMessages && (
+        <section>
+          <h3 className="dl-search-heading">消息</h3>
+          {matches.messages.map((item) => (
+            <Button key={item.id} variant="ghost" data-search-hit className="dl-search-row"
+              data-search-anchor={"message:" + item.id} onClick={(e) => openHit(e.currentTarget, item.conversationId, item.id, item.threadRootId)}>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate font-semibold">
+                    {conversationId ? item.authorName : conversations[item.conversationId]?.title || item.authorName}
+                  </span>
+                  {item.threadRootId && <span className="inline-flex shrink-0 items-center gap-1 text-xs text-shared"><MessagesSquare className="size-3.5" />话题</span>}
+                  <time className="shrink-0 text-xs tabular-nums text-muted">{formatSearchTime(item.createdAt)}</time>
+                </span>
+                <span className="mt-1 line-clamp-2 wrap-anywhere text-muted">
+                  {!conversationId && conversations[item.conversationId]?.kind === "group" && item.authorName + "："}
+                  {highlightMatch(item.plainText, query, true)}
+                </span>
+              </span>
+            </Button>
+          ))}
+          {more("messages")}
+        </section>
+      )}
+      {showFiles && (
+        <section>
+          <h3 className="dl-search-heading">文件与媒体</h3>
+          {matches.files.map(({ id, conversationId: room, sourceMessageId, threadRootId, fileName, byteSize, createdAt }) => (
+            <Button key={id} variant="ghost" data-search-hit className="dl-search-row" disabled={!room || !sourceMessageId}
+              data-search-anchor={"file:" + id} onClick={(e) => room && sourceMessageId && openHit(e.currentTarget, room, sourceMessageId, threadRootId)}>
+              <span className="dl-search-symbol"><FileText className="size-4" /></span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <span className="line-clamp-2 min-w-0 flex-1 wrap-anywhere font-medium" title={fileName}>
+                    {highlightMatch(fileName, query, true)}
+                  </span>
+                  <span className="shrink-0 text-xs text-muted">{room && sourceMessageId ? threadRootId ? "查看话题" : "定位原消息" : "来源不可用"}</span>
+                </span>
+                <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                  {!conversationId && room && conversations[room]?.title && (
+                    <span className="min-w-0 flex-1 basis-12 truncate" title={conversations[room].title}>{conversations[room].title}</span>
+                  )}
+                  <span className="shrink-0 tabular-nums">{formatAttachmentSize(byteSize)}</span>
+                  <time className="shrink-0 tabular-nums" dateTime={createdAt}>{formatSearchTime(createdAt)}</time>
+                </span>
+              </span>
+            </Button>
+          ))}
+          {more("files")}
+        </section>
+      )}
+      {status === "loading" ? <p role="status" className="dl-search-status">正在搜索…</p>
+        : status === "failed" ? (
+          <div role="status" className="dl-search-status">
+            <p>搜索暂时不可用</p>
+            <Button className="mt-2" onClick={retry}>重试</Button>
+          </div>
+        ) : !contacts.length && !groups.length && !showMessages && !showFiles && (
+          <p role="status" className="dl-search-status">{conversationId ? "当前会话中没有找到匹配的内容" : "共享空间中没有找到匹配的内容"}</p>
+        )}
+    </div>
   );
 }

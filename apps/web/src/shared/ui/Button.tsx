@@ -18,7 +18,7 @@ const buttonVariants = cva(
         secondary: "border-line-strong bg-surface/80 text-text hover:bg-soft",
         glass: "border-line bg-glass-pill text-text backdrop-blur-md hover:bg-glass-elevated",
         ghost: "border-transparent bg-transparent text-text hover:bg-soft/80",
-        danger: "border-danger/30 bg-danger-soft text-danger hover:bg-danger hover:text-white"
+        danger: "border-danger/30 bg-danger-soft text-danger hover:bg-danger hover:text-white dark:hover:text-bg"
       },
       size: {
         sm: "h-8 px-3 text-[13px]",

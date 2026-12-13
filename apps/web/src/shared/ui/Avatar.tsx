@@ -93,6 +93,23 @@ export function resolveBotAvatarPalette(
   return autoPool[hash % autoPool.length] || BOT_AVATAR_COLORS[0]!;
 }
 
+const AVATAR_TONES = [
+  "bg-sky-500/15 text-sky-800 dark:text-sky-200",
+  "bg-indigo-500/15 text-indigo-800 dark:text-indigo-200",
+  "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200",
+  "bg-amber-500/15 text-amber-800 dark:text-amber-200",
+  "bg-rose-500/15 text-rose-800 dark:text-rose-200",
+  "bg-violet-500/15 text-violet-800 dark:text-violet-200",
+];
+
+function pickTone(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
+}
+
 export function Avatar({
   name,
   src,
@@ -123,7 +140,7 @@ export function Avatar({
   const emojiSizeClass =
     size === "sm" ? "text-[16px]" : size === "lg" ? "text-[24px]" : "text-[19px]";
   const shapeClass = kind === "human" || kind === "saved" ? "rounded-full" : "rounded-entity";
-  const initial = (name.trim().slice(0, 1) || "?").toUpperCase();
+  const initial = (Array.from(name.trim())[0] || "?").toUpperCase();
   const cleanEmoji = emoji?.trim();
   const cleanSrc = src?.trim();
   const hasValidImg = Boolean(cleanSrc && failedSrc !== cleanSrc);
@@ -196,7 +213,8 @@ export function Avatar({
       ) : (
         <span
           className={cn(
-            "flex size-full items-center justify-center font-semibold border border-line bg-soft text-text",
+            "flex size-full items-center justify-center font-semibold border border-line",
+            kind === "human" ? pickTone(name.trim()) : "bg-soft text-text",
             shapeClass
           )}
         >

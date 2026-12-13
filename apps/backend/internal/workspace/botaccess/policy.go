@@ -87,18 +87,7 @@ func Load(ctx context.Context, q Queryer, spaceID, botID string) (Record, error)
 	if q == nil {
 		return Record{}, errors.New("bot access queryer is required")
 	}
-	var (
-		id, resolvedSpaceID, ownerID, botUserID, status, visibility string
-		allowDirect, allowGroup                                     bool
-		rawPolicy                                                   []byte
-	)
-	err := q.QueryRow(ctx, botAccessSelect+`WHERE b.space_id = $1 AND b.id = $2`, strings.TrimSpace(spaceID), strings.TrimSpace(botID)).Scan(
-		&id, &resolvedSpaceID, &ownerID, &botUserID, &status, &visibility, &allowDirect, &allowGroup, &rawPolicy,
-	)
-	if err != nil {
-		return Record{}, err
-	}
-	return NewRecord(id, resolvedSpaceID, ownerID, botUserID, status, visibility, allowDirect, allowGroup, rawPolicy)
+	return scanAccess(q.QueryRow(ctx, botAccessSelect+`WHERE b.space_id = $1 AND b.id = $2`, strings.TrimSpace(spaceID), strings.TrimSpace(botID)))
 }
 
 // LoadByUserID resolves the Agent Bot represented by a bot user in a space.
@@ -106,18 +95,83 @@ func LoadByUserID(ctx context.Context, q Queryer, spaceID, botUserID string) (Re
 	if q == nil {
 		return Record{}, errors.New("bot access queryer is required")
 	}
+	return scanAccess(q.QueryRow(ctx, botAccessSelect+`WHERE b.space_id = $1 AND b.bot_user_id = $2 AND b.status <> 'deleted'`, strings.TrimSpace(spaceID), strings.TrimSpace(botUserID)))
+}
+
+func scanAccess(row pgx.Row) (Record, error) {
 	var (
-		id, resolvedSpaceID, ownerID, resolvedBotUserID, status, visibility string
-		allowDirect, allowGroup                                             bool
-		rawPolicy                                                           []byte
+		id, spaceID, ownerID, botUserID, status, visibility string
+		allowDirect, allowGroup                             bool
+		rawPolicy                                           []byte
 	)
-	err := q.QueryRow(ctx, botAccessSelect+`WHERE b.space_id = $1 AND b.bot_user_id = $2 AND b.status <> 'deleted'`, strings.TrimSpace(spaceID), strings.TrimSpace(botUserID)).Scan(
-		&id, &resolvedSpaceID, &ownerID, &resolvedBotUserID, &status, &visibility, &allowDirect, &allowGroup, &rawPolicy,
-	)
-	if err != nil {
+	if err := row.Scan(&id, &spaceID, &ownerID, &botUserID, &status, &visibility, &allowDirect, &allowGroup, &rawPolicy); err != nil {
 		return Record{}, err
 	}
-	return NewRecord(id, resolvedSpaceID, ownerID, resolvedBotUserID, status, visibility, allowDirect, allowGroup, rawPolicy)
+	return NewRecord(id, spaceID, ownerID, botUserID, status, visibility, allowDirect, allowGroup, rawPolicy)
+}
+
+// DirectConversationVisibleSQL is the set-based form of PassesConversationPolicy.
+// The enclosing query supplies conversations c and the authenticated viewer
+// as viewer.user_id. It must separately establish the viewer's membership.
+const DirectConversationVisibleSQL = `NOT EXISTS (
+	SELECT 1
+	FROM conversation_members bot_cm
+	JOIN workspace_agent_bots b ON b.space_id = c.space_id AND b.bot_user_id = bot_cm.user_id
+	JOIN workspace_agent_bot_settings bs ON bs.space_id = b.space_id AND bs.bot_id = b.id
+	WHERE c.type = 'direct' AND bot_cm.conversation_id = c.id AND bot_cm.user_id <> viewer.user_id
+		AND b.status <> 'deleted' AND bs.access_policy IS NOT NULL AND bs.access_policy <> 'null'::jsonb
+		AND (b.status <> 'active' OR bs.allow_direct = 0 OR NOT COALESCE(
+			CASE bs.access_policy->'direct'->>'audience'
+				WHEN 'space_members' THEN true
+				WHEN 'owner_only' THEN b.owner_user_id = viewer.user_id
+				WHEN 'specified_members' THEN b.owner_user_id = viewer.user_id OR (
+					jsonb_typeof(bs.access_policy->'direct'->'memberIds') = 'array'
+					AND (bs.access_policy->'direct'->'memberIds') ? viewer.user_id
+				)
+				ELSE false
+			END, false))
+)`
+
+// ConversationAccessible checks current membership and the extra direct-Bot
+// policy. Message windows, thread reads and event replay must make the same
+// decision even for a conversation that was visible before a policy change.
+func ConversationAccessible(ctx context.Context, q Queryer, spaceID, actorID, conversationID string) (bool, error) {
+	var kind string
+	err := q.QueryRow(ctx, `
+		SELECT c.type FROM conversation_members cm
+		JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
+		JOIN space_members sm ON sm.space_id = c.space_id AND sm.user_id = cm.user_id
+		WHERE cm.conversation_id = $2 AND cm.user_id = $3 AND cm.removed_at IS NULL
+		  AND sm.removed_at IS NULL AND sm.role IN ('owner', 'admin', 'member')
+	`, spaceID, conversationID, actorID).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return PassesConversationPolicy(ctx, q, spaceID, actorID, conversationID, kind)
+}
+
+// PassesConversationPolicy is for callers that have already checked membership.
+// Legacy conversations retain their existing visibility when no V2 policy exists.
+func PassesConversationPolicy(ctx context.Context, q Queryer, spaceID, actorID, conversationID, kind string) (bool, error) {
+	if kind != "direct" {
+		return true, nil
+	}
+	access, err := scanAccess(q.QueryRow(ctx, botAccessSelect+`
+		JOIN conversation_members cm ON cm.user_id = b.bot_user_id
+		WHERE b.space_id = $1 AND cm.conversation_id = $2 AND cm.user_id <> $3
+		  AND b.status <> 'deleted' AND bs.access_policy IS NOT NULL
+		LIMIT 1
+	`, spaceID, conversationID, actorID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return access.Policy == nil || access.DirectAllows(actorID, true, false), nil
 }
 
 // DiscoveryAllows evaluates whether a human may discover the bot in a

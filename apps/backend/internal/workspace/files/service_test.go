@@ -137,16 +137,10 @@ func (r *fakeFileRepo) ListStaleUploads(_ context.Context, _ string, _ time.Time
 	return []StaleUploadRecord{}, nil
 }
 
-func (r *fakeFileRepo) ConversationMemberActive(_ context.Context, _, conversationID, userID string) (bool, error) {
+func (r *fakeFileRepo) ConversationAccess(_ context.Context, _, conversationID, userID string) (*ConversationAccess, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.state.members[conversationID+":"+userID], nil
-}
-
-func (r *fakeFileRepo) ParticipantOnlyConversation(_ context.Context, _, conversationID string) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.state.participant[conversationID], nil
+	return &ConversationAccess{Member: r.state.members[conversationID+":"+userID], ParticipantOnly: r.state.participant[conversationID]}, nil
 }
 
 func (r *fakeFileRepo) StorageObject(_ context.Context, objectID string) (*StorageObjectRecord, error) {
@@ -221,12 +215,8 @@ func (t *fakeFileTx) ListStaleUploads(_ context.Context, _ string, _ time.Time) 
 	return []StaleUploadRecord{}, nil
 }
 
-func (t *fakeFileTx) ConversationMemberActive(_ context.Context, _, conversationID, userID string) (bool, error) {
-	return t.state.members[conversationID+":"+userID], nil
-}
-
-func (t *fakeFileTx) ParticipantOnlyConversation(_ context.Context, _, conversationID string) (bool, error) {
-	return t.state.participant[conversationID], nil
+func (t *fakeFileTx) ConversationAccess(_ context.Context, _, conversationID, userID string) (*ConversationAccess, error) {
+	return &ConversationAccess{Member: t.state.members[conversationID+":"+userID], ParticipantOnly: t.state.participant[conversationID]}, nil
 }
 
 func (t *fakeFileTx) StorageObject(_ context.Context, objectID string) (*StorageObjectRecord, error) {

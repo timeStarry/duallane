@@ -3,11 +3,15 @@ import type {
   SyncDeltaResponse,
   UserDeviceSummary,
 } from "@duallane/protocol";
+import { isPreviewableImageMimeType } from "@/workspace-image-files";
+import { announceWorkspaceSession, captureWorkspaceOwner } from "./workspace-session";
 
 export interface ApiErrorPayload {
   code: string;
   message: string;
 }
+
+export type MessageEditBlock = { type: "text"; text: string } | { type: "mention"; userId: string; label: string };
 
 export class ApiClientError extends Error {
   readonly code: string;
@@ -20,8 +24,20 @@ export class ApiClientError extends Error {
   }
 }
 
-async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
+// Public authentication requests explicitly opt out with null. Bootstrap
+// follow-ups and sign-out can supply the actor before or after UI hydration.
+async function requestJSON<T>(
+  url: string,
+  init?: RequestInit,
+  expectedUserId?: string | null
+): Promise<T> {
+  const owner = expectedUserId === undefined ? captureWorkspaceOwner() : undefined;
+  if (owner === null || (owner?.ready && (!await owner.ready || !owner.current()))) {
+    throw new ApiClientError("auth.required", "请重新确认共享空间账号", 401);
+  }
   const headers = new Headers(init?.headers);
+  const expected = expectedUserId || owner?.userId;
+  if (expected) headers.set("X-DualLane-Expected-User", encodeURIComponent(expected));
   if (init?.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -31,11 +47,16 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
       credentials: "include",
       ...init,
       headers,
+      ...(expected ? { redirect: "error" } : {}),
     });
   } catch {
     throw new ApiClientError("network.unreachable", "无法连接后端服务，请检查本地服务是否已启动", 0);
   }
   const text = await response.text();
+  if (owner && !owner.current()) {
+    throw new ApiClientError("auth.required", "共享空间登录状态已变化", 401);
+  }
+  if (response.status === 401) owner?.expire();
   let parsed: Record<string, unknown> = {};
   let jsonValid = true;
   if (text.trim()) {
@@ -88,6 +109,7 @@ export interface SearchFileHit {
   byteSize: number;
   conversationId?: string;
   sourceMessageId?: string;
+  threadRootId?: string;
   width?: number;
   height?: number;
   thumbHash?: string;
@@ -161,14 +183,18 @@ export interface DevInviteProfileInput {
 export const apiV1 = {
   // Health, Auth & Bootstrap
   getHealth: () =>
-    requestJSON<{ ok?: boolean; workspace?: { enabled?: boolean } }>("/api/health"),
-  getBootstrap: async () => {
+    requestJSON<{ ok?: boolean; workspace?: { enabled?: boolean } }>("/api/health", undefined, null),
+  getBootstrap: async (expectedUserId?: string) => {
+    const options: RequestInit = { cache: "no-store" };
+    if (expectedUserId && typeof AbortSignal.timeout === "function") {
+      options.signal = AbortSignal.timeout(12_000);
+    }
     try {
       const win =
         typeof window !== "undefined"
           ? (window as unknown as { __dlEarlyBootstrap?: Promise<Response> | null })
           : null;
-      if (win?.__dlEarlyBootstrap) {
+      if (!expectedUserId && win?.__dlEarlyBootstrap) {
         const earlyPromise = win.__dlEarlyBootstrap;
         win.__dlEarlyBootstrap = null;
         try {
@@ -180,10 +206,14 @@ export const apiV1 = {
           // Fall through to standard requestJSON
         }
       }
-      return await requestJSON<Record<string, unknown>>("/api/v1/bootstrap");
+      return await requestJSON<Record<string, unknown>>(
+        "/api/v1/bootstrap", options, expectedUserId ?? null
+      );
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 404) {
-        return requestJSON<Record<string, unknown>>("/api/workspace/bootstrap");
+        return requestJSON<Record<string, unknown>>(
+          "/api/workspace/bootstrap", options, expectedUserId ?? null
+        );
       }
       throw err;
     }
@@ -207,7 +237,8 @@ export const apiV1 = {
       {
         method: "POST",
         body: JSON.stringify(body),
-      }
+      },
+      null
     );
   },
   createInvite: (options?: {
@@ -228,8 +259,13 @@ export const apiV1 = {
         }),
       }
     ),
-  logout: () =>
-    requestJSON<Record<string, unknown>>("/api/auth/logout", { method: "POST" }),
+  logout: async (expectedUserId?: string) => {
+    const result = await requestJSON<Record<string, unknown>>(
+      "/api/auth/logout", { method: "POST" }, expectedUserId
+    );
+    announceWorkspaceSession();
+    return result;
+  },
 
   // v1.0 Incremental Sync & Search
   sync: (sinceSeq: number) =>
@@ -237,14 +273,14 @@ export const apiV1 = {
   search: async (
     q: string,
     scope: "all" | "messages" | "files" = "all",
-    opts?: { conversationId?: string; senderId?: string; limit?: number; offset?: number }
+    opts?: { conversationId?: string; senderId?: string; limit?: number; offset?: number; signal?: AbortSignal }
   ): Promise<SearchResponse> => {
     const params = new URLSearchParams({ q, scope });
     if (opts?.conversationId) params.set("conversationId", opts.conversationId);
     if (opts?.senderId) params.set("senderId", opts.senderId);
     if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
     if (typeof opts?.offset === "number" && opts.offset > 0) params.set("offset", String(opts.offset));
-    const raw = await requestJSON<Partial<SearchResponse>>(`/api/v1/search?${params.toString()}`);
+    const raw = await requestJSON<Partial<SearchResponse>>(`/api/v1/search?${params.toString()}`, { signal: opts?.signal });
     return {
       messages: Array.isArray(raw.messages) ? raw.messages : [],
       files: Array.isArray(raw.files) ? raw.files : [],
@@ -254,7 +290,8 @@ export const apiV1 = {
     conversationId: string,
     kind: "all" | "image" | "file" = "all",
     limit = 40,
-    offset = 0
+    offset = 0,
+    signal?: AbortSignal,
   ): Promise<ConversationMediaResponse> => {
     const params = new URLSearchParams({
       kind,
@@ -262,7 +299,7 @@ export const apiV1 = {
       offset: String(offset),
     });
     const raw = await requestJSON<Partial<ConversationMediaResponse>>(
-      `/api/v1/conversations/${encodeURIComponent(conversationId)}/media?${params.toString()}`
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/media?${params.toString()}`, { signal }
     );
     return {
       items: Array.isArray(raw.items) ? raw.items : [],
@@ -271,8 +308,8 @@ export const apiV1 = {
   },
 
   // Saved Messages, Pins, Edit, Forward, Threads
-  ensureSavedConversation: () =>
-    requestJSON<{ conversationId: string }>("/api/v1/conversations/saved", { method: "POST" }),
+  ensureSavedConversation: (expectedUserId?: string) =>
+    requestJSON<{ conversationId: string }>("/api/v1/conversations/saved", { method: "POST" }, expectedUserId),
   pinMessage: (conversationId: string, messageId: string) =>
     requestJSON<{ pinned: boolean }>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/pins/${encodeURIComponent(messageId)}`,
@@ -283,10 +320,10 @@ export const apiV1 = {
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/pins/${encodeURIComponent(messageId)}`,
       { method: "DELETE" }
     ),
-  editMessage: (messageId: string, plainText: string) =>
-    requestJSON<{ ok: boolean }>(`/api/v1/messages/${encodeURIComponent(messageId)}`, {
+  editMessage: (messageId: string, plainText: string, edit: { expectedEditedAt: string; blocks?: MessageEditBlock[] }) =>
+    requestJSON<{ ok: boolean; editedAt?: string; plainText?: string }>(`/api/v1/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
-      body: JSON.stringify({ plainText }),
+      body: JSON.stringify({ plainText, ...edit }),
     }),
   recallMessage: (messageId: string, reason?: string) =>
     requestJSON<{ message?: Record<string, unknown> }>(
@@ -301,8 +338,8 @@ export const apiV1 = {
       method: "POST",
       body: JSON.stringify({ messageIds, targetConversationId }),
     }),
-  getThread: (messageId: string) =>
-    requestJSON<ThreadViewResponse>(`/api/v1/messages/${encodeURIComponent(messageId)}/thread`),
+  getThread: (messageId: string, signal?: AbortSignal) =>
+    requestJSON<ThreadViewResponse>(`/api/v1/messages/${encodeURIComponent(messageId)}/thread`, { signal }),
   listConversationThreads: (conversationId: string) =>
     requestJSON<{
       threads: Array<{
@@ -345,7 +382,8 @@ export const apiV1 = {
   },
   uploadWorkspaceFile: async (
     conversationId: string,
-    file: File
+    file: File,
+    signal?: AbortSignal
   ): Promise<{
     id: string;
     fileName: string;
@@ -356,6 +394,14 @@ export const apiV1 = {
     previewUrl: string;
     usedToday?: number;
   }> => {
+    const owner = captureWorkspaceOwner();
+    const checkOwner = () => {
+      signal?.throwIfAborted();
+      if (owner && !owner.current()) {
+        throw new ApiClientError("auth.required", "共享空间登录状态已变化", 401);
+      }
+    };
+    checkOwner();
     const mimeType = file.type || "application/octet-stream";
     const reserved = await requestJSON<{
       status?: string;
@@ -375,6 +421,7 @@ export const apiV1 = {
       };
     }>("/api/workspace/files/uploads/reserve", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         fileName: file.name,
         mimeType,
@@ -389,17 +436,18 @@ export const apiV1 = {
     }
 
     const uploadId = reserved.upload.id;
-    const rawBuffer = await file.arrayBuffer();
+    checkOwner();
     let finalAttachment = reserved.attachment;
     let finalUsedToday = reserved.usedToday;
 
     if (reserved.upload.mode === "chunked" && reserved.upload.partCount > 1) {
       const partSize = reserved.upload.partSize || 4 * 1024 * 1024;
       for (let partNumber = 1; partNumber <= reserved.upload.partCount; partNumber++) {
+        checkOwner();
         const start = (partNumber - 1) * partSize;
-        const end = Math.min(rawBuffer.byteLength, start + partSize);
-        const chunk = rawBuffer.slice(start, end);
+        const chunk = await file.slice(start, start + partSize).arrayBuffer();
         const digestBuf = await crypto.subtle.digest("SHA-256", chunk);
+        checkOwner();
         const sha256Hex = Array.from(new Uint8Array(digestBuf))
           .map((b) => b.toString(16).padStart(2, "0"))
           .join("");
@@ -412,14 +460,17 @@ export const apiV1 = {
               "X-Content-SHA256": sha256Hex,
             },
             body: chunk,
+            signal,
           }
         );
       }
+      checkOwner();
       const completed = await requestJSON<{
         usedToday?: number;
         attachment?: { id: string; fileName: string; mimeType: string; byteSize: number };
       }>(`/api/workspace/files/uploads/${encodeURIComponent(uploadId)}/complete`, {
         method: "POST",
+        signal,
       });
       if (completed.attachment) finalAttachment = completed.attachment;
       if (typeof completed.usedToday === "number") finalUsedToday = completed.usedToday;
@@ -432,25 +483,28 @@ export const apiV1 = {
         headers: {
           "Content-Type": "application/octet-stream",
         },
-        body: rawBuffer,
+        body: file,
+        signal,
       });
       if (completed.attachment) finalAttachment = completed.attachment;
       if (typeof completed.usedToday === "number") finalUsedToday = completed.usedToday;
     }
 
+    checkOwner();
     const attId = finalAttachment?.id || reserved.attachment?.id || "";
     if (!attId) {
       throw new ApiClientError("upload.incomplete", "文件上传未返回有效附件标识", 500);
     }
     const downloadUrl = `/api/workspace/files/${encodeURIComponent(attId)}/download`;
-    const previewUrl = mimeType.startsWith("image/")
+    const returnedMime = finalAttachment?.mimeType || mimeType;
+    const previewUrl = isPreviewableImageMimeType(returnedMime)
       ? `/api/workspace/files/${encodeURIComponent(attId)}/preview`
       : downloadUrl;
 
     return {
       id: attId,
       fileName: finalAttachment?.fileName || file.name,
-      mimeType: finalAttachment?.mimeType || mimeType,
+      mimeType: returnedMime,
       byteSize: finalAttachment?.byteSize ?? file.size,
       url: previewUrl,
       downloadUrl,
@@ -542,8 +596,8 @@ export const apiV1 = {
     requestJSON<{ commands: BotCommandSpec[] }>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/bot-commands`
     ),
-  getPreferences: () =>
-    requestJSON<{ preferences?: Record<string, unknown> }>("/api/v1/preferences"),
+  getPreferences: (expectedUserId?: string) =>
+    requestJSON<{ preferences?: Record<string, unknown> }>("/api/v1/preferences", undefined, expectedUserId),
   savePreferences: (preferences: Record<string, unknown>) =>
     requestJSON<{ saved: boolean }>("/api/v1/preferences", {
       method: "PUT",
@@ -562,6 +616,7 @@ export const apiV1 = {
       lastReadMessageId?: string | null;
       lastReadSeq?: number | null;
       unreadCount?: number;
+      mentionCount?: number;
       firstUnreadMessageId?: string | null;
     }>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/read`,
@@ -671,7 +726,6 @@ export const apiV1 = {
       body: JSON.stringify(patch),
     }),
   uploadBotAvatar: async (botId: string, file: File) => {
-    const rawBuffer = await file.arrayBuffer();
     return requestJSON<{ avatarUrl: string }>(
       `/api/v1/bots/${encodeURIComponent(botId)}/avatar`,
       {
@@ -679,7 +733,7 @@ export const apiV1 = {
         headers: {
           "Content-Type": file.type || "image/png",
         },
-        body: rawBuffer,
+        body: file,
       }
     );
   },
@@ -869,7 +923,6 @@ export const apiV1 = {
       params.set("versionCode", String(overrides.versionCode));
     }
     const qs = params.toString();
-    const rawBuffer = await file.arrayBuffer();
     return requestJSON<{ release: MobileClientReleaseDTO }>(
       `/api/v1/admin/mobile-release/apk${qs ? `?${qs}` : ""}`,
       {
@@ -877,7 +930,7 @@ export const apiV1 = {
         headers: {
           "Content-Type": "application/vnd.android.package-archive",
         },
-        body: rawBuffer,
+        body: file,
       }
     );
   },
@@ -904,12 +957,12 @@ export const apiV1 = {
     requestJSON<EmailChallengeSummaryDTO>("/api/v1/auth/email/send-code", {
       method: "POST",
       body: JSON.stringify({ email }),
-    }),
+    }, null),
   verifyLoginEmail: (email: string, challengeId: string, code: string) =>
     requestJSON<EmailVerifyLoginResponseDTO>("/api/v1/auth/email/verify", {
       method: "POST",
       body: JSON.stringify({ email, challengeId, code, client: "web" }),
-    }),
+    }, null),
   getWorkspaceEmailSettings: () =>
     requestJSON<{ settings: AdminEmailSettingsDTO }>("/api/workspace/settings/email"),
   testWorkspaceEmailSettings: (input: AdminEmailSettingsInput) =>
@@ -959,7 +1012,6 @@ export const apiV1 = {
       body: JSON.stringify(patch),
     }),
   uploadMyAvatar: async (file: File) => {
-    const rawBuffer = await file.arrayBuffer();
     return requestJSON<{ user?: Record<string, unknown>; avatarUrl?: string }>(
       "/api/workspace/me/avatar",
       {
@@ -967,7 +1019,7 @@ export const apiV1 = {
         headers: {
           "Content-Type": file.type || "image/png",
         },
-        body: rawBuffer,
+        body: file,
       }
     );
   },
@@ -1006,11 +1058,8 @@ export const apiV1 = {
     requestJSON<{ notifications: OfflineEmailNotificationsDTO }>(
       "/api/workspace/me/notifications"
     ),
-  updateMyNotifications: (patch: {
-    enabled: boolean;
-    immediateEnabled: boolean;
-    digestEnabled: boolean;
-  }) =>
+  updateMyNotifications: (patch: Partial<Pick<OfflineEmailNotificationsDTO,
+    "enabled" | "immediateEnabled" | "digestEnabled">>) =>
     requestJSON<{ notifications: OfflineEmailNotificationsDTO }>(
       "/api/workspace/me/notifications",
       {
@@ -1045,7 +1094,6 @@ export const apiV1 = {
       }
     }
     const qs = params.toString();
-    const rawBuffer = await file.arrayBuffer();
     return requestJSON<{ emote: CustomEmoteDTO }>(
       `/api/workspace/me/emotes${qs ? `?${qs}` : ""}`,
       {
@@ -1054,7 +1102,7 @@ export const apiV1 = {
           "Content-Type": file.type || "application/octet-stream",
           "X-DualLane-File-Name": encodeURIComponent(file.name),
         },
-        body: rawBuffer,
+        body: file,
       }
     );
   },
@@ -1274,18 +1322,21 @@ export interface EmailChallengeSummaryDTO {
   challengeId: string;
   maskedEmail: string;
   expiresAt: string;
+  resendAfterSeconds?: number;
 }
 
 export interface BoundEmailStatusDTO {
-  bound: boolean;
+  boundEmail?: string;
+  bound?: boolean;
   email?: string;
   maskedEmail?: string;
 }
 
 export interface EmailVerifyLoginResponseDTO {
-  ok: boolean;
-  client: "web" | "mobile" | string;
-  user?: Record<string, unknown>;
+  ok?: boolean;
+  client?: string;
+  user?: { id?: string };
+  session?: { expiresAt?: string };
 }
 
 export interface AdminEmailSettingsDTO {
@@ -1601,6 +1652,9 @@ export interface OfflineEmailNotificationsDTO {
   immediateEnabled: boolean;
   digestEnabled: boolean;
   email?: string | null;
+  maskedEmail?: string | null;
+  emailVerified?: boolean;
+  mailAvailable?: boolean;
   verified?: boolean;
   source?: string;
 }

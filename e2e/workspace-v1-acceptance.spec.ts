@@ -227,6 +227,8 @@ test.describe("DualLane v1.0 Shared Workspace Login, Search, File Transfer & 320
     browser,
     baseURL,
   }) => {
+    // Two browser sessions share a single onboarding, upload and download lifecycle.
+    test.setTimeout(120_000);
     const contextOwner = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       acceptDownloads: true,
@@ -253,6 +255,10 @@ test.describe("DualLane v1.0 Shared Workspace Login, Search, File Transfer & 320
       await expect(pageOwner).toHaveURL(/\/workspace$/);
       await pageOwner.getByRole("radio", { name: "邮箱验证码" }).click();
       await expect(pageOwner.getByRole("textbox", { name: "登录邮箱" })).toBeVisible();
+      const loginOTP = pageOwner.getByRole("textbox", { name: "登录验证码" });
+      await loginOTP.focus();
+      await pageOwner.keyboard.insertText("123 456");
+      await expect(loginOTP).toHaveValue("123456");
       await expect(pageOwner.getByText(/GitHub 已验证的主邮箱/)).toBeVisible();
       await pageOwner.getByRole("radio", { name: "GitHub 登录", exact: true }).click();
       await expect(pageOwner.getByRole("button", { name: "使用 GitHub 登录共享空间" })).toBeVisible();

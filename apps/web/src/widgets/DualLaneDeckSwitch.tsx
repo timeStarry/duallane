@@ -1,9 +1,9 @@
 import React, { useEffect, useId, useState } from "react";
 import { ArrowLeftRight } from "lucide-react";
-import { motion, useReducedMotion } from "motion/react";
+import { useCompactViewport, useSystemReducedMotion } from "@/shared/lib/use-compact-viewport";
 import type { LaneId } from "@/entities/lane/store";
 import { useThemeStore } from "@/shared/theme/vibrancy";
-import { Tooltip } from "@/shared/ui";
+import { Button, Tooltip } from "@/shared/ui";
 import { cn } from "@/shared/lib/cn";
 
 export interface DualLaneDeckSwitchProps {
@@ -89,7 +89,8 @@ export function DualLaneDeckSwitch({
   className,
 }: DualLaneDeckSwitchProps) {
   const rawId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const osReducedMotion = useReducedMotion();
+  const compact = useCompactViewport();
+  const osReducedMotion = useSystemReducedMotion();
   const storeReducedMotion = useThemeStore((s) => s.reducedMotion);
   const preferReducedMotion = Boolean(osReducedMotion || storeReducedMotion);
 
@@ -111,6 +112,7 @@ export function DualLaneDeckSwitch({
   }
 
   const effectiveFrontCard = preferReducedMotion ? activeLane : frontCard;
+  const phase = preferReducedMotion ? "idle" : shufflePhase;
 
   useEffect(() => {
     if (shufflePhase === "idle") {
@@ -132,10 +134,10 @@ export function DualLaneDeckSwitch({
   let bluePose: CardPose;
   let amberPose: CardPose;
 
-  if (shufflePhase === "fan-to-p2p") {
+  if (phase === "fan-to-p2p") {
     amberPose = POSES.fanToP2P.amberIncoming;
     bluePose = POSES.fanToP2P.blueOutgoing;
-  } else if (shufflePhase === "fan-to-workspace") {
+  } else if (phase === "fan-to-workspace") {
     bluePose = POSES.fanToWorkspace.blueIncoming;
     amberPose = POSES.fanToWorkspace.amberOutgoing;
   } else if (activeLane === "workspace") {
@@ -146,11 +148,16 @@ export function DualLaneDeckSwitch({
     bluePose = hovered ? POSES.p2pFront.blueHover : POSES.p2pFront.blue;
   }
 
-  const cardTransition = preferReducedMotion
-    ? { duration: 0.14, ease: "easeOut" as const }
-    : shufflePhase !== "idle"
-      ? { duration: FAN_OUT_MS / 1000, ease: [0.22, 1, 0.36, 1] as [number, number, number, number] }
-      : { type: "spring" as const, stiffness: 410, damping: 26, mass: 0.84 };
+  function cardStyle({ x, y, rotate, scale, opacity }: CardPose): React.CSSProperties {
+    const duration = phase === "idle" ? 200 : FAN_OUT_MS;
+    return {
+      transformOrigin: "128px 128px",
+      transform: `translate(${x}px, ${y}px) rotate(${rotate}deg) scale(${scale})`,
+      opacity,
+      transition: preferReducedMotion ? "none" :
+        `transform ${duration}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${duration}ms ease-out`,
+    };
+  }
 
   const blueGradId = `dl-deck-blue-${rawId}`;
   const amberGradId = `dl-deck-amber-${rawId}`;
@@ -163,14 +170,11 @@ export function DualLaneDeckSwitch({
   const frontPose = effectiveFrontCard === "workspace" ? bluePose : amberPose;
 
   const renderBlueCard = (isFront: boolean) => (
-    <motion.g
+    <g
       key="card-workspace"
       data-card-lane="workspace"
       data-card-depth={isFront ? "front" : "back"}
-      initial={false}
-      animate={bluePose}
-      transition={cardTransition}
-      style={{ transformOrigin: "128px 128px" }}
+      style={cardStyle(bluePose)}
       filter={isFront ? `url(#${dropShadowId})` : undefined}
     >
       <rect
@@ -209,18 +213,15 @@ export function DualLaneDeckSwitch({
         fill="#E0F2FE"
         fillOpacity={isFront ? 0.38 : 0.18}
       />
-    </motion.g>
+    </g>
   );
 
   const renderAmberCard = (isFront: boolean) => (
-    <motion.g
+    <g
       key="card-p2p"
       data-card-lane="p2p"
       data-card-depth={isFront ? "front" : "back"}
-      initial={false}
-      animate={amberPose}
-      transition={cardTransition}
-      style={{ transformOrigin: "128px 128px" }}
+      style={cardStyle(amberPose)}
       filter={isFront ? `url(#${dropShadowId})` : undefined}
     >
       <rect
@@ -251,7 +252,7 @@ export function DualLaneDeckSwitch({
         fill="#FFFBEB"
         fillOpacity={isFront ? 0.34 : 0.16}
       />
-    </motion.g>
+    </g>
   );
 
   const showBgP2PPulse = activeLane === "workspace" && hasActiveP2PRoom;
@@ -272,23 +273,23 @@ export function DualLaneDeckSwitch({
         } (⌘1 / ⌘\\)`;
 
   return (
-    <Tooltip content={tooltipText} side="right">
-      <motion.button
+    <Tooltip content={tooltipText} side={compact ? "top" : "right"}>
+      <Button
+        variant="ghost"
         type="button"
         data-testid="dual-lane-deck-switch"
         data-active-lane={activeLane}
         data-front-card={effectiveFrontCard}
         aria-label={ariaLabel}
-        whileTap={preferReducedMotion ? undefined : { scale: 0.93 }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         onFocus={() => setHovered(true)}
         onBlur={() => setHovered(false)}
         onClick={() => onToggleLane(nextLane)}
         className={cn(
-          "group relative flex flex-col items-center gap-1.5 rounded-2xl p-1 outline-none transition-colors cursor-pointer",
+          "group relative flex h-auto flex-col items-center gap-1.5 rounded-2xl border-0 p-1 outline-none hover:bg-transparent active:scale-100",
           "focus-visible:ring-2 focus-visible:ring-focus",
-          "max-compact:flex-row max-compact:gap-1.5 max-compact:rounded-xl max-compact:bg-dl-surface-subtle/75 max-compact:px-2 max-compact:py-1 max-compact:border max-compact:border-dl-border-hairline",
+          "max-compact:min-h-11 max-compact:flex-row max-compact:gap-1.5 max-compact:rounded-xl max-compact:bg-dl-surface-subtle/75 max-compact:px-2 max-compact:py-1 max-compact:border max-compact:border-dl-border-hairline",
           className
         )}
       >
@@ -321,16 +322,13 @@ export function DualLaneDeckSwitch({
           >
             <defs>
               <clipPath id={backClipId}>
-                <motion.rect
+                <rect
                   x="70"
                   y="57"
                   width="116"
                   height="142"
                   rx="34"
-                  initial={false}
-                  animate={backPose}
-                  transition={cardTransition}
-                  style={{ transformOrigin: "128px 128px" }}
+                  style={cardStyle(backPose)}
                 />
               </clipPath>
               <filter
@@ -385,16 +383,13 @@ export function DualLaneDeckSwitch({
 
             {/* Pearlescent Liquid Vibrancy intersection shimmer across the card overlap */}
             <g clipPath={`url(#${backClipId})`} style={{ pointerEvents: "none" }}>
-              <motion.rect
+              <rect
                 x="70"
                 y="57"
                 width="116"
                 height="142"
                 rx="34"
-                initial={false}
-                animate={frontPose}
-                transition={cardTransition}
-                style={{ transformOrigin: "128px 128px" }}
+                style={cardStyle(frontPose)}
                 fill={`url(#${lensGradId})`}
               />
             </g>
@@ -436,7 +431,7 @@ export function DualLaneDeckSwitch({
             strokeWidth={2.2}
           />
         </span>
-      </motion.button>
+      </Button>
     </Tooltip>
   );
 }

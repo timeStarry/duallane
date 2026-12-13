@@ -585,17 +585,20 @@ export function renderInlineMarkdownNodes(
     }
 
     // 2. @所有人 pill
-    if (ch === "@" && text.startsWith("@所有人", i)) {
+    const broadcast = lane === "workspace" && ch === "@" && (!i || /\s/u.test(text[i - 1]!))
+      ? /^@(all|所有人)(?=$|[\s,.!?，。！？])/i.exec(text.slice(i, i + 5))
+      : null;
+    if (broadcast) {
       flushPlain(i);
       nodes.push(
         <span
           key={`${keyPrefix}_all_${i}`}
           className="mx-0.5 inline-flex items-center rounded-md bg-black/14 dark:bg-white/16 px-1.5 py-0.5 text-[13px] font-semibold"
         >
-          @所有人
+          {broadcast[0]}
         </span>
       );
-      i += 4;
+      i += broadcast[0].length;
       continue;
     }
 

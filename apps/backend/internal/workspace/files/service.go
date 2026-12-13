@@ -711,11 +711,11 @@ func (s *Service) reserveUpload(ctx context.Context, input ReserveUploadInput, l
 				invalid := validationError("conversation.required", "会话不能为空")
 				return nil, reject(invalid, "file.upload", "conversation", "", "conversation.required"), nil
 			}
-			active, checkErr := tx.ConversationMemberActive(ctx, s.space(), conversationID, actor.ID)
+			access, checkErr := tx.ConversationAccess(ctx, s.space(), conversationID, actor.ID)
 			if checkErr != nil {
 				return nil, nil, normalizeRepositoryError(checkErr)
 			}
-			if !active {
+			if access == nil || !access.Member {
 				return nil, reject(conversationNotFoundError(), "file.upload", "conversation", conversationID, "not a conversation member"), nil
 			}
 		} else {
@@ -830,7 +830,7 @@ func (s *Service) UploadPart(ctx context.Context, input UploadPartInput) (Upload
 	if uploadID == "" {
 		return UploadPartResult{}, uploadInvalidError()
 	}
-	transfer, _, err := s.loadOwnedUpload(ctx, s.repo, actor.ID, uploadID)
+	transfer, _, err := s.preflightUpload(ctx, actor.ID, uploadID, input.Meta, s.lookupActor)
 	if err != nil {
 		return UploadPartResult{}, err
 	}
@@ -876,8 +876,8 @@ func (s *Service) UploadPart(ctx context.Context, input UploadPartInput) (Upload
 		if err := tx.Lock(ctx, uploadLockKey(uploadID)); err != nil {
 			return nil, nil, normalizeRepositoryError(err)
 		}
-		if _, _, loadErr := s.loadOwnedUpload(ctx, tx, currentActor.ID, uploadID); loadErr != nil {
-			return nil, nil, loadErr
+		if _, _, denied, loadErr := s.loadWritableUpload(ctx, tx, currentActor.ID, uploadID); loadErr != nil || denied != nil {
+			return nil, denied, loadErr
 		}
 		existing, err := tx.GetUploadPart(ctx, uploadID, input.PartNumber)
 		if err != nil {
@@ -925,6 +925,44 @@ func uploadLockKey(uploadID string) string {
 	return "workspace-upload:" + uploadID
 }
 
+// Check before accepting bytes and again under the upload lock. Cancellation
+// only needs ownership so a revoked uploader can still release the reservation.
+func (s *Service) preflightUpload(ctx context.Context, actorID, uploadID string, meta auth.RequestMeta, lookup fileActorLookup) (*TransferRecord, *AttachmentRecord, error) {
+	transfer, attachment, denied, err := s.loadWritableUpload(ctx, s.repo, actorID, uploadID)
+	if denied != nil {
+		_, err = s.withActorTransaction(ctx, actorID, meta, lookup, func(Tx, *auth.Actor, time.Time) (any, *rejection, error) {
+			return nil, denied, nil
+		})
+	}
+	return transfer, attachment, err
+}
+
+func (s *Service) loadWritableUpload(ctx context.Context, repo ReadRepository, actorID, uploadID string) (*TransferRecord, *AttachmentRecord, *rejection, error) {
+	transfer, attachment, err := s.loadOwnedUpload(ctx, repo, actorID, uploadID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	allowed, err := s.uploadDestinationAllowed(ctx, repo, actorID, *attachment)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !allowed {
+		return nil, nil, reject(uploadInvalidError(), "file.upload", attachmentTargetType, attachment.ID, "not a conversation member"), nil
+	}
+	return transfer, attachment, nil, nil
+}
+
+func (s *Service) uploadDestinationAllowed(ctx context.Context, repo ReadRepository, actorID string, attachment AttachmentRecord) (bool, error) {
+	if attachment.Visibility != string(VisibilityConversation) {
+		return true, nil
+	}
+	access, err := repo.ConversationAccess(ctx, s.space(), pointerValue(attachment.ConversationID), actorID)
+	if err != nil {
+		return false, normalizeRepositoryError(err)
+	}
+	return access != nil && access.Member, nil
+}
+
 func (s *Service) loadOwnedUpload(ctx context.Context, repo ReadRepository, actorID, uploadID string) (*TransferRecord, *AttachmentRecord, error) {
 	transfer, attachment, err := s.loadUploaderRecords(ctx, repo, actorID, uploadID)
 	if err != nil {
@@ -948,7 +986,7 @@ func (s *Service) loadUploaderRecords(ctx context.Context, repo ReadRepository, 
 	if err != nil {
 		return nil, nil, normalizeRepositoryError(err)
 	}
-	if attachment == nil || attachment.UploaderID != actorID || attachment.UploadTransferID != transfer.ID {
+	if attachment == nil || attachment.SpaceID != s.space() || attachment.UploaderID != actorID || attachment.UploadTransferID != transfer.ID {
 		return nil, nil, uploadInvalidError()
 	}
 	return transfer, attachment, nil
@@ -987,21 +1025,23 @@ func (s *Service) getUploadStatus(ctx context.Context, input UploadStatusInput, 
 		return UploadStatus{}, err
 	}
 	result := UploadStatus{Status: transfer.Status, UploadID: uploadID, Mode: mode, PartSize: UploadPartSize, PartCount: partCount, Parts: []UploadPartRecord{}}
+	// A recovered upload, even if completed, still requires current membership.
+	visible, err := s.uploadDestinationAllowed(ctx, s.repo, actor.ID, *attachment)
+	if err != nil {
+		return UploadStatus{}, err
+	}
+	if !visible {
+		return UploadStatus{}, uploadInvalidError()
+	}
 	if transfer.Status == string(TransferCompleted) && attachment.Status == string(AttachmentAvailable) {
-		visible, _, visibilityErr := s.attachmentVisible(ctx, s.repo, actor, *attachment)
-		if visibilityErr != nil {
-			return UploadStatus{}, visibilityErr
-		}
-		// Recovery is still a resource read: upload ownership cannot restore
-		// access after the uploader has left the destination conversation.
-		if visible && attachment.Visibility == string(VisibilityConversation) && attachment.ConversationID != nil {
-			visible, err = s.repo.ConversationMemberActive(ctx, s.space(), *attachment.ConversationID, actor.ID)
+		if attachment.Visibility != string(VisibilityConversation) {
+			visible, _, err = s.attachmentVisible(ctx, s.repo, actor, *attachment)
 			if err != nil {
-				return UploadStatus{}, normalizeRepositoryError(err)
+				return UploadStatus{}, err
 			}
-		}
-		if !visible {
-			return UploadStatus{}, uploadInvalidError()
+			if !visible {
+				return UploadStatus{}, uploadInvalidError()
+			}
 		}
 		result.Attachment = ptrAttachment(projectAttachment(*attachment, actor))
 		return result, nil
@@ -1049,7 +1089,7 @@ func (s *Service) completeUpload(ctx context.Context, input CompleteUploadInput,
 	if uploadID == "" {
 		return UploadResult{}, uploadInvalidError()
 	}
-	transfer, attachment, err := s.loadOwnedUpload(ctx, s.repo, actor.ID, uploadID)
+	transfer, attachment, err := s.preflightUpload(ctx, actor.ID, uploadID, input.Meta, lookup)
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -1161,9 +1201,9 @@ func (s *Service) completeUpload(ctx context.Context, input CompleteUploadInput,
 		if err := lockKeys(ctx, tx, uploadLockKey(uploadID), storageObjectLockKey(objectRecord.ID)); err != nil {
 			return nil, nil, normalizeRepositoryError(err)
 		}
-		currentTransfer, currentAttachment, loadErr := s.loadOwnedUpload(ctx, tx, currentActor.ID, uploadID)
-		if loadErr != nil {
-			return nil, nil, loadErr
+		currentTransfer, currentAttachment, denied, loadErr := s.loadWritableUpload(ctx, tx, currentActor.ID, uploadID)
+		if loadErr != nil || denied != nil {
+			return nil, denied, loadErr
 		}
 		if currentTransfer.ByteSize != objectRecord.ByteSize || currentAttachment.ID != attachment.ID {
 			return nil, nil, validationError(CodeUploadSizeMismatch, MessageUploadSizeMismatch)
@@ -1348,7 +1388,15 @@ func (s *Service) failUpload(ctx context.Context, input FailUploadInput, lookup 
 		if usageErr != nil {
 			return nil, nil, normalizeRepositoryError(usageErr)
 		}
-		return UploadResult{Status: string(TransferFailed), ID: uploadID, UsedToday: maxInt64(used, 0), RemainingBytes: remainingQuota(used, s.dailyQuotaBytes), DailyQuotaBytes: s.dailyQuotaBytes, Attachment: ptrAttachment(projectAttachment(*failedAttachment, currentActor))}, nil, nil
+		result := UploadResult{Status: string(TransferFailed), ID: uploadID, UsedToday: maxInt64(used, 0), RemainingBytes: remainingQuota(used, s.dailyQuotaBytes), DailyQuotaBytes: s.dailyQuotaBytes}
+		visible, _, visibilityErr := s.attachmentVisible(ctx, tx, currentActor, *failedAttachment)
+		if visibilityErr != nil {
+			return nil, nil, visibilityErr
+		}
+		if visible {
+			result.Attachment = ptrAttachment(projectAttachment(*failedAttachment, currentActor))
+		}
+		return result, nil, nil
 	})
 	if err != nil {
 		return UploadResult{}, err
@@ -1525,11 +1573,11 @@ func (s *Service) canRemoveAttachment(ctx context.Context, repo ReadRepository, 
 	if record.ConversationID == nil {
 		return true, nil
 	}
-	participantOnly, err := repo.ParticipantOnlyConversation(ctx, s.space(), *record.ConversationID)
+	access, err := repo.ConversationAccess(ctx, s.space(), *record.ConversationID, actor.ID)
 	if err != nil {
 		return false, normalizeRepositoryError(err)
 	}
-	return !participantOnly, nil
+	return access != nil && !access.ParticipantOnly, nil
 }
 
 func (s *Service) GetDownloadableAttachment(ctx context.Context, actorID, attachmentID string, meta auth.RequestMeta) (Attachment, error) {
@@ -1590,24 +1638,13 @@ func (s *Service) attachmentVisible(ctx context.Context, repo ReadRepository, ac
 		if record.ConversationID == nil || strings.TrimSpace(*record.ConversationID) == "" {
 			return false, "file not visible", nil
 		}
-		if record.UploaderID == actor.ID {
-			return true, "", nil
-		}
-		active, err := repo.ConversationMemberActive(ctx, s.space(), *record.ConversationID, actor.ID)
+		access, err := repo.ConversationAccess(ctx, s.space(), *record.ConversationID, actor.ID)
 		if err != nil {
 			return false, "", normalizeRepositoryError(err)
 		}
-		if active {
+		if access != nil && (access.Member || record.UploaderID == actor.ID ||
+			(!access.ParticipantOnly && (actor.Role == "owner" || actor.Role == "admin"))) {
 			return true, "", nil
-		}
-		if actor.Role == "owner" || actor.Role == "admin" {
-			participantOnly, participantErr := repo.ParticipantOnlyConversation(ctx, s.space(), *record.ConversationID)
-			if participantErr != nil {
-				return false, "", normalizeRepositoryError(participantErr)
-			}
-			if !participantOnly {
-				return true, "", nil
-			}
 		}
 		return false, "not a conversation member", nil
 	default:
@@ -1847,6 +1884,12 @@ func (s *Service) RemoveAttachment(ctx context.Context, input RemoveAttachmentIn
 		canRemove, canRemoveErr := s.canRemoveAttachment(ctx, tx, currentActor, *record)
 		if canRemoveErr != nil {
 			return nil, nil, canRemoveErr
+		}
+		if canRemove && record.Visibility == string(VisibilityConversation) && record.UploaderID == currentActor.ID {
+			canRemove, _, canRemoveErr = s.attachmentVisible(ctx, tx, currentActor, *record)
+			if canRemoveErr != nil {
+				return nil, nil, canRemoveErr
+			}
 		}
 		if !canRemove {
 			return nil, reject(permissionDeniedError(), "file.remove", attachmentTargetType, record.ID, "insufficient permission"), nil

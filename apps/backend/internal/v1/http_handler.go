@@ -426,18 +426,19 @@ func (h *HTTPHandler) handleConversationTyping(w http.ResponseWriter, r *http.Re
 }
 
 func (h *HTTPHandler) handleEditMessage(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		PlainText string `json:"plainText"`
-	}
+	var body MessageTextEdit
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "v1.bad_json", "请求格式无效")
 		return
 	}
-	if err := h.service.EditMessage(r.Context(), actorFromContext(r.Context()).ID, chi.URLParam(r, "messageId"), body.PlainText); err != nil {
+	saved, err := h.service.EditMessage(r.Context(), actorFromContext(r.Context()).ID, chi.URLParam(r, "messageId"), body)
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "editedAt": messages.FormatEditedAt(&saved.EditedAt), "plainText": saved.PlainText,
+	})
 }
 
 func (h *HTTPHandler) handleForwardMessages(w http.ResponseWriter, r *http.Request) {
@@ -987,7 +988,7 @@ func (h *HTTPHandler) handleBotEditMessage(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	if err := h.service.EditMessage(r.Context(), botAuth.UserID, messageID, body.PlainText); err != nil {
+	if _, err := h.service.EditMessage(r.Context(), botAuth.UserID, messageID, MessageTextEdit{PlainText: body.PlainText}); err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -1806,6 +1807,10 @@ func writeServiceError(w http.ResponseWriter, err error) {
 			msg = "请求过于频繁，请稍后再试"
 		}
 		writeJSONError(w, http.StatusTooManyRequests, "v1.rate_limited", msg)
+	case errors.Is(err, ErrThreadRetention):
+		writeJSONError(w, http.StatusConflict, "v1.thread_retention", "已达到会话消息保留上限，回复未发送。请返回会话发送。")
+	case errors.Is(err, ErrMessageChanged):
+		writeJSONError(w, http.StatusConflict, "v1.message_changed", "消息已在其他设备更改，请核对后再编辑")
 	case errors.Is(err, ErrEmailAlreadyBound):
 		writeJSONError(w, http.StatusConflict, "v1.email_already_bound", "该邮箱已被其他空间成员绑定")
 	case errors.Is(err, ErrChallengeInvalid):

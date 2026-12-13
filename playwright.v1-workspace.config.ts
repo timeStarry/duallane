@@ -7,7 +7,12 @@ const apiURL = `http://127.0.0.1:${apiPort}`;
 
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: ["workspace-v1-acceptance.spec.ts"],
+  testMatch: [
+    "workspace-v1-acceptance.spec.ts",
+    "workspace-composer-lifecycle.spec.ts",
+    "workspace-search-continuity.spec.ts",
+    "workspace-email-settings.spec.ts",
+  ],
   outputDir: ".private-test-results/v1-workspace-acceptance",
   fullyParallel: false,
   workers: 1,

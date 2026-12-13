@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/auth"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/botaccess"
 	workspaceMessages "github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 )
 
@@ -183,11 +184,18 @@ func (r *PGRepository) EventVisible(ctx context.Context, actor *auth.Actor, even
 	if actor == nil || strings.TrimSpace(actor.ID) == "" || strings.TrimSpace(event.SpaceID) == "" {
 		return false, nil
 	}
+	eventConversation := pointerString(event.ConversationID)
+	if payloadConversation := stringField(payload, "conversationId"); payloadConversation != "" {
+		if eventConversation != "" && eventConversation != payloadConversation {
+			return false, nil
+		}
+		eventConversation = payloadConversation
+	}
 
 	// Topic rows are the authoritative visibility boundary for topic events and
 	// topic-backed message projections. Check this before generic conversation
 	// visibility so a conversation member who left a topic cannot replay it.
-	if topicID := stringField(payload, "topicId"); topicID != "" {
+	if topicID := stringField(payload, "topicId"); topicID != "" && (strings.HasPrefix(event.Type, "topic.") || strings.HasPrefix(event.Type, "message.")) {
 		var topicSpaceID, conversationID string
 		err := r.pool.QueryRow(ctx, `
 			SELECT space_id, conversation_id FROM topics WHERE id = $1
@@ -198,14 +206,14 @@ func (r *PGRepository) EventVisible(ctx context.Context, actor *auth.Actor, even
 		if err != nil {
 			return false, internalError("check workspace topic visibility", err)
 		}
-		if topicSpaceID != event.SpaceID {
+		if topicSpaceID != event.SpaceID || (eventConversation != "" && eventConversation != conversationID) {
 			return false, nil
 		}
 		member, err := r.conversationMemberActive(ctx, event.SpaceID, conversationID, actor.ID)
 		if err != nil || !member || actor.Role == "auditor" {
 			return false, err
 		}
-		if strings.HasPrefix(event.Type, "topic.message.") || (event.Type == "message.created" && payload["topicCard"] != true) {
+		if strings.HasPrefix(event.Type, "topic.message.") || (strings.HasPrefix(event.Type, "message.") && payload["topicCard"] != true) {
 			var joined bool
 			err := r.pool.QueryRow(ctx, `
 				SELECT EXISTS (
@@ -219,6 +227,9 @@ func (r *PGRepository) EventVisible(ctx context.Context, actor *auth.Actor, even
 			return joined, nil
 		}
 		return true, nil
+	}
+	if strings.HasPrefix(event.Type, "topic.message.") {
+		return false, nil
 	}
 
 	if event.Type == "card.created" || event.Type == "card.updated" || event.Type == "card.invalidated" {
@@ -274,22 +285,32 @@ func (r *PGRepository) EventVisible(ctx context.Context, actor *auth.Actor, even
 		}
 		return r.removedMemberVisible(ctx, event.SpaceID, actor.ID, targetID)
 	}
-	if event.Type == "conversation.notification_updated" || event.Type == "emote.library.updated" || event.Type == "emote.settings.updated" {
+	if event.Type == "emote.library.updated" || event.Type == "emote.settings.updated" {
 		return pointerString(event.TargetType) == "user" && pointerString(event.TargetID) == actor.ID, nil
+	}
+	if event.Type == "conversation.notification_updated" &&
+		(pointerString(event.TargetType) != "user" || pointerString(event.TargetID) != actor.ID || eventConversation == "") {
+		return false, nil
 	}
 	if pointerString(event.TargetType) == "attachment" && pointerString(event.TargetID) != "" {
 		return r.attachmentVisible(ctx, actor, event)
 	}
+	if strings.HasPrefix(event.Type, "attachment.") {
+		return false, nil
+	}
 	if event.Type == "conversation.member_removed" && pointerString(event.TargetType) == "user" && pointerString(event.TargetID) == actor.ID {
 		return true, nil
 	}
-	if event.ConversationID == nil || *event.ConversationID == "" {
+	if eventConversation == "" {
+		if strings.HasPrefix(event.Type, "message.") || strings.HasPrefix(event.Type, "reaction.") {
+			return false, nil
+		}
 		return actor.Role != "auditor", nil
 	}
 	if !conversationReadAllowed(actor.Role) {
 		return false, nil
 	}
-	return r.conversationMemberActive(ctx, event.SpaceID, *event.ConversationID, actor.ID)
+	return r.conversationMemberActive(ctx, event.SpaceID, eventConversation, actor.ID)
 }
 
 func (r *PGRepository) memberVisible(ctx context.Context, spaceID string, actor *auth.Actor, visibleUserID string) (bool, error) {
@@ -359,18 +380,31 @@ func (r *PGRepository) removedMemberVisible(ctx context.Context, spaceID, viewer
 func (r *PGRepository) attachmentVisible(ctx context.Context, actor *auth.Actor, event EventRecord) (bool, error) {
 	var spaceID, uploaderID, visibility string
 	var conversationID *string
+	var policyDirect bool
 	err := r.pool.QueryRow(ctx, `
-		SELECT space_id, uploader_id, conversation_id, visibility
-		FROM attachments WHERE id = $1
-	`, pointerString(event.TargetID)).Scan(&spaceID, &uploaderID, &conversationID, &visibility)
+		SELECT a.space_id, a.uploader_id, a.conversation_id, a.visibility, EXISTS (
+			SELECT 1 FROM conversations c
+			JOIN conversation_members cm ON cm.conversation_id = c.id
+			JOIN workspace_agent_bots b ON b.space_id = c.space_id AND b.bot_user_id = cm.user_id
+			JOIN workspace_agent_bot_settings bs ON bs.space_id = b.space_id AND bs.bot_id = b.id
+			WHERE c.id = a.conversation_id AND c.space_id = a.space_id AND c.type = 'direct'
+				AND b.status <> 'deleted' AND bs.access_policy IS NOT NULL
+		)
+		FROM attachments a WHERE a.id = $1
+	`, pointerString(event.TargetID)).Scan(&spaceID, &uploaderID, &conversationID, &visibility, &policyDirect)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, internalError("check attachment event visibility", err)
 	}
-	if spaceID != event.SpaceID {
+	if spaceID != event.SpaceID || (event.ConversationID != nil && pointerString(event.ConversationID) != pointerString(conversationID)) {
 		return false, nil
+	}
+	// Neither a historical uploader nor a workspace admin can bypass a
+	// direct-bot policy that has since been revoked.
+	if visibility == "conversation" && policyDirect && (uploaderID == actor.ID || actor.Role == "owner" || actor.Role == "admin") {
+		return r.conversationMemberActive(ctx, event.SpaceID, pointerString(conversationID), actor.ID)
 	}
 	if uploaderID == actor.ID || visibility == "private_staging" {
 		return uploaderID == actor.ID, nil
@@ -421,14 +455,7 @@ func (r *PGRepository) participantOnlyConversation(ctx context.Context, spaceID,
 }
 
 func (r *PGRepository) conversationMemberActive(ctx context.Context, spaceID, conversationID, userID string) (bool, error) {
-	var active bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM conversation_members cm
-			INNER JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
-			WHERE cm.conversation_id = $2 AND cm.user_id = $3 AND cm.removed_at IS NULL
-		)
-	`, spaceID, conversationID, userID).Scan(&active)
+	active, err := botaccess.ConversationAccessible(ctx, r.pool, spaceID, userID, conversationID)
 	if err != nil {
 		return false, internalError("check conversation event visibility", err)
 	}

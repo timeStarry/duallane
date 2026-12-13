@@ -474,6 +474,7 @@ type MessageTrigger struct {
 	AuthorID           string
 	ReplyToAuthorID    string
 	ThreadRootAuthorID string
+	Forwarded          bool
 	ContentJSON        []byte
 	PlainText          string
 	DeletedAt          *time.Time

@@ -19,6 +19,12 @@ type fakeRepository struct {
 	earliest    int64
 	lookupCount int
 	after       []int64
+	projected   []int64
+}
+
+func (f *fakeRepository) ProjectEventPayload(_ context.Context, _ *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error) {
+	f.projected = append(f.projected, event.Seq)
+	return payload, nil
 }
 
 func (f *fakeRepository) LookupActor(_ context.Context, _, _ string) (*auth.Actor, error) {
@@ -279,6 +285,9 @@ func TestReplayAppliesLimitAfterVisibilityAndUsesBoundedPages(t *testing.T) {
 	}
 	if !reflect.DeepEqual(repo.after, []int64{0, 2}) {
 		t.Fatalf("page cursors = %v, want bounded pages through seq 3", repo.after)
+	}
+	if !reflect.DeepEqual(repo.projected, []int64{2, 3}) {
+		t.Fatalf("hydrated events = %v, want only returned events", repo.projected)
 	}
 }
 

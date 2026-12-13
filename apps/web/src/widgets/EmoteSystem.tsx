@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeftRight,
@@ -36,6 +36,7 @@ import {
   type EmoteItem,
   type EmotePack,
 } from "@/emotes";
+import { isStickerImageMimeType } from "@/workspace-image-files";
 import { CachedEmoteImage } from "@/emote-image-cache";
 import {
   ChatSafeLink,
@@ -47,6 +48,7 @@ import {
   useDisplayPrefsStore,
 } from "@/shared/lib/display-prefs";
 import { useRecentEmojisStore } from "@/shared/lib/recent-emojis-v1";
+import { useCompactViewport } from "@/shared/lib/use-compact-viewport";
 import {
   resolveCustomEmoteSrc,
   resolveOrderedPickerTabKeys,
@@ -150,15 +152,7 @@ export function extractFavoritableSource(msg: V1Message): {
   const keyFromPlain = findFirstImageEmoteKey(msg.plainText || "");
   if (keyFromPlain) return { emoteKey: keyFromPlain };
 
-  const imgAtt = msg.attachments?.find(
-    (a) =>
-      a.id &&
-      (a.mimeType === "image/png" ||
-        a.mimeType === "image/jpeg" ||
-        a.mimeType === "image/webp" ||
-        a.mimeType === "image/gif" ||
-        a.mimeType === "image/bmp")
-  );
+  const imgAtt = msg.attachments?.find((a) => a.id && isStickerImageMimeType(a.mimeType));
   if (imgAtt) return { attachmentId: imgAtt.id };
   return null;
 }
@@ -200,9 +194,43 @@ export function ReactionKeyDisplay({ emoteKey }: { emoteKey: string }) {
   return <span className="leading-none">{emoteKey}</span>;
 }
 
+function usePackStrip(activeKey: string | undefined, activeIndex: number, count: number) {
+  const [strip, setStrip] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const selected = strip?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    if (!strip || !selected) return;
+    const updateEdges = () => {
+      const left = strip.scrollLeft > 1 ? 14 : 0;
+      const right = strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 1 ? 14 : 0;
+      strip.style.setProperty("mask-image", left || right
+        ? `linear-gradient(to right, transparent, black ${left}px, black calc(100% - ${right}px), transparent)`
+        : "none");
+    };
+    // The portal can mount after the opening render. Keep the chat's own scroll position intact.
+    const reveal = () => {
+      const bounds = strip.getBoundingClientRect();
+      const item = selected.getBoundingClientRect();
+      if (item.left < bounds.left + 14) strip.scrollBy({ left: item.left - bounds.left - 14 });
+      else if (item.right > bounds.right - 14) strip.scrollBy({ left: item.right - bounds.right + 14 });
+      updateEdges();
+    };
+    reveal();
+    strip.addEventListener("scroll", updateEdges, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
+    observer?.observe(strip);
+    return () => {
+      observer?.disconnect();
+      strip.removeEventListener("scroll", updateEdges);
+    };
+  }, [strip, activeKey, activeIndex, count]);
+  return setStrip;
+}
+
 export function ReactionPickerPopoverContent({
+  packsOnly = false,
   onSelectReaction,
 }: {
+  packsOnly?: boolean;
   onSelectReaction: (emoteKey: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -214,10 +242,11 @@ export function ReactionPickerPopoverContent({
   );
   const activePack =
     enabledPacks.find((p) => p.id === selectedPackId) || enabledPacks[0] || visibleEmotePacks[0];
+  const setStrip = usePackStrip(activePack?.id, enabledPacks.indexOf(activePack), enabledPacks.length);
 
   return (
-    <div className={cn("space-y-1.5", expanded ? "w-68" : "w-auto")}>
-      <div className="flex items-center gap-0.5">
+    <div className={cn("space-y-1.5 max-compact:w-[min(272px,calc(100vw-48px))]", packsOnly || expanded ? "w-68" : "w-auto")}>
+      <div className={cn("flex flex-wrap items-center gap-0.5", packsOnly && "hidden")}>
         {QUICK_REACTION_ITEMS.map((r) => (
           <Button
             key={r.key}
@@ -225,7 +254,7 @@ export function ReactionPickerPopoverContent({
             size="sm"
             variant="ghost"
             aria-label={`回应 ${r.label}`}
-            className="h-7 w-7 rounded-full p-0 text-sm"
+            className="size-7 max-compact:size-11 rounded-full p-0 text-sm"
             onClick={() => {
               useRecentEmojisStore.getState().recordEmoji(r.key);
               onSelectReaction(r.key);
@@ -238,30 +267,32 @@ export function ReactionPickerPopoverContent({
           label={expanded ? "收起更多表情回应" : "更多表情包回应"}
           size="sm"
           variant="ghost"
-          className="size-7 rounded-full"
+          className="size-7 max-compact:size-11 rounded-full"
           onClick={() => setExpanded((v) => !v)}
         >
           <Plus className={cn("size-3.5 transition-transform", expanded && "rotate-45")} />
         </IconButton>
       </div>
 
-      {expanded && activePack && (
-        <div className="border-t border-dl-border-hairline pt-1.5 space-y-1.5">
-          <div className="dl-scroll flex items-center gap-1 overflow-x-auto pb-0.5">
+      {(packsOnly || expanded) && activePack && (
+        <div className={cn("space-y-1.5", !packsOnly && "border-t border-dl-border-hairline pt-1.5")}>
+          <div ref={setStrip} role="group" aria-label="回应分类"
+            className="dl-scroll flex items-center gap-1 overflow-x-auto overscroll-x-contain pb-0.5">
             {enabledPacks.map((pack) => (
               <Button
                 key={pack.id}
                 type="button"
                 size="sm"
                 variant={pack.id === activePack.id ? "primary" : "ghost"}
-                className="h-6 shrink-0 rounded-lg px-2 text-[11px]"
+                aria-pressed={pack.id === activePack.id}
+                className="h-6 max-compact:h-11 max-compact:min-w-11 shrink-0 rounded-lg px-2 text-[11px]"
                 onClick={() => setSelectedPackId(pack.id)}
               >
                 {pack.label}
               </Button>
             ))}
           </div>
-          <div className="dl-scroll grid max-h-44 grid-cols-7 gap-1 overflow-y-auto p-0.5">
+          <div key={activePack.id} className="dl-scroll grid max-h-44 max-compact:max-h-[max(44px,calc(var(--radix-popover-content-available-height)-76px))] grid-cols-7 max-compact:grid-cols-5 gap-1 overflow-y-auto p-0.5">
             {activePack.items.map((item) => (
               <Button
                 key={item.id}
@@ -270,7 +301,7 @@ export function ReactionPickerPopoverContent({
                 variant="ghost"
                 title={item.label}
                 aria-label={`回应 ${item.label}`}
-                className="h-8 w-8 rounded-lg p-0"
+                className="size-8 max-compact:size-11 rounded-lg p-0"
                 onClick={() => {
                   const fullKey = `${activePack.id}:${item.id}`;
                   if (activePack.id === "emoji") {
@@ -572,6 +603,9 @@ export function MessageRichContent({
           }
           if (block.type === "mention") {
             const rawLabel = block.label.replace(/^@/, "");
+            if (msg.forwarded) {
+              return <React.Fragment key={i}>@{rawLabel.startsWith("__duallane_") ? "机器人" : rawLabel}</React.Fragment>;
+            }
             const liveName = members[block.userId]?.displayName;
             const cleanLabel =
               liveName ||
@@ -672,6 +706,38 @@ interface OrderedPickerTabDescriptor {
   builtinSampleSrc?: string;
 }
 
+function RecentEmojiStrip({ pack, onSelect }: {
+  pack: EmotePack;
+  onSelect: (item: EmoteItem, packId: EmotePack["id"]) => void;
+}) {
+  // Recording usage must not move the buttons under a finger or keyboard focus.
+  const [recent] = useState(() => useRecentEmojisStore.getState().recentIds
+    .map((id) => pack.items.find((item) => item.id === id))
+    .filter((item): item is EmoteItem => Boolean(item)));
+  if (!recent.length) return null;
+  return (
+    <div className="space-y-1">
+      <div className="text-xs font-semibold text-dl-text-tertiary">最近使用</div>
+      <div role="group" aria-label="最近使用" className="dl-scroll flex gap-1 overflow-x-auto overscroll-x-contain">
+        {recent.map((item) => (
+          <Button
+            key={item.id}
+            type="button"
+            variant="ghost"
+            title={item.label}
+            className="size-9 shrink-0 rounded-xl p-0 max-compact:size-11"
+            onClick={() => onSelect(item, "emoji")}
+          >
+            <span className="text-lg leading-none max-compact:text-[22px]">
+              {item.kind === "unicode" ? item.value : item.label}
+            </span>
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function EmoteStickerPopover({
   lane,
   conversationId,
@@ -688,11 +754,11 @@ export function EmoteStickerPopover({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [selectedTab, setSelectedTab] = useState<PickerTabKey | null>(null);
+  const [openingTab, setOpeningTab] = useState<PickerTabKey | null>(null);
   const [reorderingTabs, setReorderingTabs] = useState(false);
   const [draggingTabKey, setDraggingTabKey] = useState<PickerTabKey | null>(null);
   const [dragOverTabKey, setDragOverTabKey] = useState<PickerTabKey | null>(null);
-  const recentIds = useRecentEmojisStore((s) => s.recentIds);
-  const recordEmoji = useRecentEmojisStore((s) => s.recordEmoji);
+  const compact = useCompactViewport();
   const [uploading, setUploading] = useState(false);
   const [sharingBusy, setSharingBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -719,7 +785,8 @@ export function EmoteStickerPopover({
     moveTabOrder,
     reorderTabBefore,
   } = useEmoteStore();
-  const favoriteEmotes = useMemo(() => selectFavoriteEmotes(library.entries), [library.entries]);
+  const workspaceEntries = lane === "workspace" ? library.entries : null;
+  const favoriteEmotes = useMemo(() => workspaceEntries ? selectFavoriteEmotes(workspaceEntries) : [], [workspaceEntries]);
 
   useEffect(() => {
     if (open && lane === "workspace" && !hydrated) {
@@ -783,13 +850,21 @@ export function EmoteStickerPopover({
   }, [enabledBuiltinPacks, lane, library.collections, tabOrder]);
 
   const availableTabKeys = useMemo(() => orderedTabs.map((t) => t.key), [orderedTabs]);
-  const defaultTabKey: PickerTabKey =
-    orderedTabs[0]?.key || (lane === "workspace" ? "favorites" : "emoji");
-  const activeTab: PickerTabKey =
-    selectedTab && orderedTabs.some((t) => t.key === selectedTab)
-      ? selectedTab
-      : defaultTabKey;
+  const firstTab = orderedTabs[0]?.key || (lane === "workspace" ? "favorites" : "emoji");
+  const handleOpenChange = (next: boolean) => {
+    if (next) {
+      // A late favorites response must not move the active pack during a selection.
+      const skipEmpty = firstTab === "favorites" && !favoriteEmotes.length &&
+        !tabOrder.includes(firstTab) && availableTabKeys.includes("emoji");
+      setOpeningTab(skipEmpty ? "emoji" : firstTab);
+    }
+    setOpen(next);
+  };
+  const activeTab = selectedTab && availableTabKeys.includes(selectedTab)
+    ? selectedTab
+    : openingTab && availableTabKeys.includes(openingTab) ? openingTab : firstTab;
   const setActiveTab = (tab: PickerTabKey) => setSelectedTab(tab);
+  const setStrip = usePackStrip(activeTab, availableTabKeys.indexOf(activeTab), availableTabKeys.length);
 
   const persistTabOrderToServer = (order: string[]) => {
     void updateUserPreferences({ emoteTabOrder: order });
@@ -831,7 +906,7 @@ export function EmoteStickerPopover({
 
   const handleSelectBuiltin = (item: EmoteItem, packId: EmotePack["id"], shiftKey = false) => {
     if (packId === "emoji" && item.kind === "unicode") {
-      recordEmoji(item.id);
+      if (lane === "workspace") useRecentEmojisStore.getState().recordEmoji(item.id);
       onInsertText(item.value);
       return;
     }
@@ -872,7 +947,7 @@ export function EmoteStickerPopover({
     try {
       const share = await createPackShare(collectionId, isPreviewMode);
       if (share) {
-        await sendStickerPackShare(conversationId, share);
+        if (!await sendStickerPackShare(conversationId, share)) return;
         showToast(`已将「${share.name}」发送到当前会话`);
         setOpen(false);
       }
@@ -897,20 +972,34 @@ export function EmoteStickerPopover({
   const trimmedQuery = query.trim().toLowerCase();
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <IconButton
           type="button"
           size="sm"
           variant="ghost"
           disabled={disabled}
-          className="rounded-xl shrink-0 text-dl-text-secondary hover:text-dl-lane-shared"
+          className={cn(
+            "rounded-xl shrink-0 text-dl-text-secondary max-compact:size-11",
+            lane === "workspace" ? "hover:text-dl-lane-shared" : "hover:text-dl-lane-direct"
+          )}
           label="表情与贴纸"
         >
           <Smile className="size-4" strokeWidth={1.85} />
         </IconButton>
       </PopoverTrigger>
-      <PopoverContent side="top" align="start" className="w-[348px] max-w-[92vw] p-0 overflow-hidden">
+      <PopoverContent
+        side="top"
+        align="start"
+        className="flex max-h-[var(--radix-popover-content-available-height)] w-[348px] max-w-[92vw] flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-0"
+        onOpenAutoFocus={(event) => {
+          // Focusing search on touch screens opens the keyboard over the picker.
+          if (compact && event.currentTarget instanceof HTMLElement) {
+            event.preventDefault();
+            event.currentTarget.focus({ preventScroll: true });
+          }
+        }}
+      >
         <input
           ref={fileInputRef}
           type="file"
@@ -922,15 +1011,15 @@ export function EmoteStickerPopover({
         />
 
         {/* Top Search & Quick Pack Actions */}
-        <div className="flex items-center gap-1.5 border-b border-dl-border-hairline px-2.5 py-2">
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-dl-border-hairline px-2.5 py-2 max-compact:py-1">
           <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-dl-text-tertiary" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索表情、贴纸或关键词…"
+              placeholder={compact ? "搜索表情" : "搜索表情、贴纸或关键词…"}
               aria-label="搜索表情与贴纸"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 text-xs max-compact:h-11 max-compact:text-base"
             />
           </div>
           {lane === "workspace" && (
@@ -939,20 +1028,22 @@ export function EmoteStickerPopover({
                 type="button"
                 size="sm"
                 variant="secondary"
-                className="h-8 shrink-0 gap-1 px-2.5 text-xs"
+                className="h-8 shrink-0 gap-1 px-2.5 text-xs max-compact:size-11 max-compact:px-0"
+                aria-label="新建表情包"
                 onClick={() => {
                   setOpen(false);
                   openStudio("create");
                 }}
               >
                 <FolderPlus className="size-3.5" />
-                建包
+                <span className="max-compact:hidden">建包</span>
               </Button>
               <IconButton
                 label="调整表情栏标签顺序"
                 size="sm"
                 variant={reorderingTabs ? "primary" : "ghost"}
-                className="size-8 shrink-0"
+                className="size-8 shrink-0 max-compact:size-11"
+                aria-pressed={reorderingTabs}
                 onClick={() => setReorderingTabs((v) => !v)}
               >
                 <ArrowLeftRight className="size-3.5" />
@@ -961,7 +1052,7 @@ export function EmoteStickerPopover({
                 label="管理表情与贴纸包"
                 size="sm"
                 variant="ghost"
-                className="size-8 shrink-0"
+                className="size-8 shrink-0 max-compact:size-11"
                 onClick={() => {
                   setOpen(false);
                   openStudio("packs");
@@ -977,8 +1068,11 @@ export function EmoteStickerPopover({
         {!trimmedQuery && (
           <>
             <div
+              ref={setStrip}
+              role="group"
+              aria-label="表情分类"
               data-testid="emote-picker-tab-strip"
-              className="dl-scroll flex items-center gap-1 overflow-x-auto border-b border-dl-border-hairline bg-dl-surface-subtle/45 px-2 py-1.5"
+              className="dl-scroll flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto overscroll-x-contain border-b border-dl-border-hairline bg-dl-surface-subtle/45 px-2 py-1.5 max-compact:py-1"
             >
               {orderedTabs.map((tab) => {
                 const isActive = activeTab === tab.key;
@@ -991,7 +1085,9 @@ export function EmoteStickerPopover({
                     key={tab.key}
                     type="button"
                     size="sm"
-                    draggable={lane === "workspace"}
+                    draggable={lane === "workspace" && !compact}
+                    aria-pressed={isActive}
+                    title={tab.label}
                     onDragStart={(e) => {
                       if (lane !== "workspace") return;
                       setDraggingTabKey(tab.key);
@@ -1027,8 +1123,8 @@ export function EmoteStickerPopover({
                     }}
                     variant={isActive ? "primary" : "ghost"}
                     className={cn(
-                      "h-7 shrink-0 gap-1.5 rounded-lg px-2 text-xs max-w-[132px]",
-                      lane === "workspace" && "cursor-grab active:cursor-grabbing",
+                      "h-7 max-w-[132px] shrink-0 gap-1.5 rounded-lg px-2 text-xs max-compact:h-11 max-compact:min-w-11 max-compact:text-[13px]",
+                      lane === "workspace" && !compact && "cursor-grab active:cursor-grabbing",
                       isDragTarget && "ring-2 ring-dl-lane-shared"
                     )}
                     onClick={() => setActiveTab(tab.key)}
@@ -1053,15 +1149,15 @@ export function EmoteStickerPopover({
             </div>
 
             {lane === "workspace" && reorderingTabs && (
-              <div className="flex items-center justify-between gap-1 border-b border-dl-border-hairline bg-dl-lane-shared/8 px-2.5 py-1 text-[11px]">
-                <span className="truncate font-medium text-dl-text-secondary">
-                  排序「{orderedTabs.find((t) => t.key === activeTab)?.label || "当前栏"}」· 亦可直接拖拽标签
+              <div className="flex shrink-0 items-center justify-between gap-1 border-b border-dl-border-hairline bg-dl-lane-shared/8 px-2.5 py-1 text-xs">
+                <span className="min-w-0 truncate font-medium text-dl-text-secondary">
+                  移动「{orderedTabs.find((t) => t.key === activeTab)?.label || "当前栏"}」{!compact && " · 也可拖动标签"}
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
                   <IconButton
                     size="sm"
                     variant="ghost"
-                    className="size-6 rounded-md"
+                    className="size-6 rounded-md max-compact:size-11"
                     label="移至首位（默认打开）"
                     disabled={availableTabKeys.indexOf(activeTab) <= 0}
                     onClick={() =>
@@ -1073,7 +1169,7 @@ export function EmoteStickerPopover({
                   <IconButton
                     size="sm"
                     variant="ghost"
-                    className="size-6 rounded-md"
+                    className="size-6 rounded-md max-compact:size-11"
                     label="向前移动标签"
                     disabled={availableTabKeys.indexOf(activeTab) <= 0}
                     onClick={() =>
@@ -1085,7 +1181,7 @@ export function EmoteStickerPopover({
                   <IconButton
                     size="sm"
                     variant="ghost"
-                    className="size-6 rounded-md"
+                    className="size-6 rounded-md max-compact:size-11"
                     label="向后移动标签"
                     disabled={
                       availableTabKeys.indexOf(activeTab) < 0 ||
@@ -1102,7 +1198,7 @@ export function EmoteStickerPopover({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-6 rounded-md px-1.5 text-[11px] text-dl-text-tertiary"
+                      className="h-6 rounded-md px-1.5 text-xs text-dl-text-tertiary max-compact:size-11"
                       onClick={() => setTabOrder([], persistTabOrderToServer)}
                     >
                       重置
@@ -1115,7 +1211,8 @@ export function EmoteStickerPopover({
         )}
 
         {/* Active Content Area */}
-        <div className="dl-scroll h-68 overflow-y-auto p-2.5">
+        <div key={trimmedQuery ? `query:${trimmedQuery}` : activeTab} role="region" aria-label="表情列表"
+          className="dl-scroll h-68 min-h-20 min-w-0 overflow-x-hidden overflow-y-auto p-2.5">
           {trimmedQuery ? (
             <div className="space-y-3">
               {lane === "workspace" && (
@@ -1175,7 +1272,7 @@ export function EmoteStickerPopover({
                     <div
                       className={cn(
                         "grid gap-1",
-                        pack.id === "emoji" ? "grid-cols-8" : "grid-cols-5"
+                        pack.id === "emoji" ? "grid-cols-8 max-compact:grid-cols-[repeat(auto-fill,minmax(44px,1fr))]" : "grid-cols-5"
                       )}
                     >
                       {hits.map((item) => (
@@ -1186,17 +1283,17 @@ export function EmoteStickerPopover({
                           title={item.label}
                           className={cn(
                             "rounded-xl p-1",
-                            pack.id === "emoji" ? "h-9 w-9" : "h-13 w-full"
+                            pack.id === "emoji" ? "size-9 max-compact:h-11 max-compact:w-full" : "h-13 w-full"
                           )}
                           onClick={(e) => handleSelectBuiltin(item, pack.id, e.shiftKey)}
                         >
                           {item.kind === "unicode" ? (
-                            <span className="text-lg leading-none">{item.value}</span>
+                            <span className="text-lg leading-none max-compact:text-[22px]">{item.value}</span>
                           ) : (
                             <CachedEmoteImage
                               src={item.src}
                               alt={item.label}
-                              className="size-9 object-contain"
+                              className="size-9 max-w-full object-contain"
                             />
                           )}
                         </Button>
@@ -1216,7 +1313,7 @@ export function EmoteStickerPopover({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-6 gap-1 px-2 text-[11px] text-dl-lane-shared"
+                  className="h-6 shrink-0 gap-1 px-2 text-xs text-dl-lane-shared max-compact:h-11"
                   onClick={() => openStudio("create")}
                 >
                   <Sparkles className="size-3" />
@@ -1248,7 +1345,7 @@ export function EmoteStickerPopover({
                     <img
                       src={resolveCustomEmoteSrc(emote)}
                       alt={emote.label}
-                      className="size-13 object-contain"
+                      className="size-13 max-w-full object-contain"
                       loading="lazy"
                     />
                   </Button>
@@ -1279,7 +1376,7 @@ export function EmoteStickerPopover({
                       size="sm"
                       variant="primary"
                       busy={sharingBusy}
-                      className="h-7 gap-1 px-2 text-[11px]"
+                      className="h-7 gap-1 px-2 text-xs max-compact:h-11"
                       onClick={() => void handleSharePackToChat(selectedCollection.id)}
                     >
                       <SendHorizontal className="size-3" />
@@ -1291,7 +1388,7 @@ export function EmoteStickerPopover({
                       label="复制表情包分享链接"
                       size="sm"
                       variant="ghost"
-                      className="size-7"
+                      className="size-7 max-compact:size-11"
                       onClick={() => void handleCopyPackLink(selectedCollection.id)}
                     >
                       <Link2 className="size-3.5" />
@@ -1327,7 +1424,7 @@ export function EmoteStickerPopover({
                     <img
                       src={resolveCustomEmoteSrc(emote)}
                       alt={emote.label}
-                      className="size-13 object-contain"
+                      className="size-13 max-w-full object-contain"
                       loading="lazy"
                     />
                   </Button>
@@ -1342,43 +1439,16 @@ export function EmoteStickerPopover({
                 visibleEmotePacks[0];
               if (!pack) return null;
 
-              const recentItems =
-                pack.id === "emoji"
-                  ? recentIds
-                      .map((id) => pack.items.find((x) => x.id === id))
-                      .filter((x): x is EmoteItem => Boolean(x))
-                  : [];
-
               return (
                 <div className="space-y-2.5">
-                  {recentItems.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] font-semibold text-dl-text-tertiary">
-                        最近常用
-                      </div>
-                      <div className="grid grid-cols-8 gap-1">
-                        {recentItems.map((item) => (
-                          <Button
-                            key={`recent-${item.id}`}
-                            type="button"
-                            variant="ghost"
-                            title={item.label}
-                            className="h-9 w-9 rounded-xl p-0"
-                            onClick={() => handleSelectBuiltin(item, "emoji")}
-                          >
-                            <span className="text-lg leading-none">
-                              {item.kind === "unicode" ? item.value : item.label}
-                            </span>
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
+                  {lane === "workspace" && pack.id === "emoji" && (
+                    <RecentEmojiStrip pack={pack} onSelect={handleSelectBuiltin} />
                   )}
 
                   <div
                     className={cn(
                       "grid gap-1",
-                      pack.id === "emoji" ? "grid-cols-8" : "grid-cols-5"
+                      pack.id === "emoji" ? "grid-cols-8 max-compact:grid-cols-[repeat(auto-fill,minmax(44px,1fr))]" : "grid-cols-5"
                     )}
                   >
                     {pack.items.map((item) => (
@@ -1391,21 +1461,21 @@ export function EmoteStickerPopover({
                         className={cn(
                           "rounded-xl p-1",
                           pack.id === "emoji"
-                            ? "h-9 w-9"
-                            : "flex h-14 w-full flex-col items-center justify-center gap-0.5"
+                            ? "size-9 max-compact:h-11 max-compact:w-full"
+                            : "flex h-16 min-w-0 w-full flex-col items-center justify-center gap-0.5"
                         )}
                         onClick={(e) => handleSelectBuiltin(item, pack.id, e.shiftKey)}
                       >
                         {item.kind === "unicode" ? (
-                          <span className="text-lg leading-none">{item.value}</span>
+                          <span className="text-lg leading-none max-compact:text-[22px]">{item.value}</span>
                         ) : (
                           <>
                             <CachedEmoteImage
                               src={item.src}
                               alt={item.label}
-                              className="size-8 object-contain"
+                              className="size-8 max-w-full object-contain"
                             />
-                            <span className="max-w-full truncate text-[9px] text-dl-text-tertiary">
+                            <span className="max-w-full truncate text-[11px] text-dl-text-tertiary">
                               {item.label}
                             </span>
                           </>
@@ -1421,8 +1491,8 @@ export function EmoteStickerPopover({
 
         {/* Footer Mode Toggle */}
         {lane === "workspace" && (
-          <div className="flex items-center justify-between border-t border-dl-border-hairline bg-dl-surface-subtle/35 px-3 py-1.5 text-[11px] text-dl-text-secondary">
-            <span>点击图片表情直接作为贴纸发出</span>
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-dl-border-hairline bg-dl-surface-subtle/35 px-3 py-1.5 text-xs text-dl-text-secondary max-compact:py-0">
+            <span>点击图片表情直接发送</span>
             <Switch
               label="点击图片表情直接发送"
               checked={settings.clickImageEmoteToSend}
@@ -1538,7 +1608,7 @@ export function EmoteStudioPanel() {
     try {
       const share = await createPackShare(collectionId, isPreviewMode);
       if (share) {
-        await sendStickerPackShare(activeConversationId, share);
+        if (!await sendStickerPackShare(activeConversationId, share)) return;
         showToast(`已发送「${share.name}」到 ${activeConv?.title || "当前对话"}`);
         closeStudio();
       }

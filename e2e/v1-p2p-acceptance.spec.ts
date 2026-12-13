@@ -252,11 +252,12 @@ test.describe("DualLane v1.0 P2P Direct Lane, File Transfer, 320px Responsive, A
       await expect(firstBubbleA).not.toContainText("对端已收");
 
       // 4. Verify CommandSearchModal & SettingsModal centering
-      await pageA.getByRole("button", { name: "全局搜索" }).click();
-      const searchDialog = pageA.getByRole("dialog", { name: /全局搜索/ });
+      await pageA.getByRole("button", { name: "查找直连消息", exact: true }).click();
+      const searchDialog = pageA.getByRole("dialog", { name: "查找直连消息", exact: true });
       await expect(searchDialog).toBeVisible();
-      await searchDialog.getByPlaceholder("输入关键词、文件名或指令…").fill("第一条待发加密消息");
-      await expect(searchDialog).toContainText(secretText);
+      await searchDialog.getByRole("textbox", { name: "查找直连消息" }).fill("第一条待发加密消息");
+      await expect(searchDialog.locator("[data-search-hit]")).toContainText(secretText);
+      await expect(searchDialog.getByRole("textbox", { name: "全局搜索关键词" })).toHaveCount(0);
       await pageA.keyboard.press("Escape");
       await expect(searchDialog).toBeHidden();
 
@@ -514,8 +515,8 @@ test.describe("DualLane v1.0 P2P Direct Lane, File Transfer, 320px Responsive, A
       await assertAccessibleNamesAndContrast(page, "320px P2P List Light Mode");
 
       // 5. Open Search Modal & Settings Modal at 320px -> verify inside 320px bounds + Dark Mode WCAG AA contrast
-      await page.getByRole("button", { name: "全局搜索" }).click();
-      const searchDialog = page.getByRole("dialog", { name: /全局搜索/ });
+      await page.getByRole("button", { name: "查找直连消息", exact: true }).click();
+      const searchDialog = page.getByRole("dialog", { name: "查找直连消息", exact: true });
       await expect(searchDialog).toBeVisible();
       await assertNoOverflowOrControlOverlap(page, 320, "320px Search Modal");
       await page.keyboard.press("Escape");
@@ -542,6 +543,10 @@ test.describe("DualLane v1.0 P2P Direct Lane, File Transfer, 320px Responsive, A
       await assertAccessibleNamesAndContrast(page, "320px P2P Chat Dark Mode");
 
       await page.getByRole("button", { name: "退出直连房间" }).click();
+      const leaveDialog = page.getByRole("dialog", { name: "退出当前直连房间？" });
+      await expect(leaveDialog).toBeVisible();
+      await assertNoOverflowOrControlOverlap(page, 320, "320px Private Exit Confirmation");
+      await leaveDialog.getByRole("button", { name: "确认退出" }).click();
       expect(page.url()).not.toContain("/direct/");
       expect(page.url()).not.toContain("#k=");
       await expect(page.getByRole("button", { name: /房间 #/ })).toHaveCount(0);

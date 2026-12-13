@@ -25,19 +25,20 @@ export function ContextMenuContent({
   return (
     <RadixContextMenu.Portal>
       <RadixContextMenu.Content
+        collisionPadding={12}
         className={cn(
-          "dl-anim-popover dl-glass-elevated z-popover min-w-[208px] rounded-panel border border-line p-1.5 text-text focus:outline-none",
+          "dl-anim-popover dl-glass-elevated z-popover min-w-[208px] max-compact:max-w-[calc(100vw-20px)] max-h-[var(--radix-popper-available-height)] overflow-y-auto rounded-panel border border-line p-1.5 text-text focus:outline-none",
           className
         )}
       >
         {onQuickReaction && (
           <>
-            <div className="mb-1 flex items-center justify-between gap-1 px-1 py-0.5">
+            <div className="mb-1 flex items-center justify-between gap-1 max-compact:gap-0.5 px-1 py-0.5">
               {emojis.map((emoji) => (
                 <RadixContextMenu.Item
                   key={emoji}
                   onSelect={() => onQuickReaction(emoji)}
-                  className="flex size-8 cursor-pointer items-center justify-center rounded-control text-[17px] transition-transform duration-120 hover:scale-125 hover:bg-soft/90 focus:bg-soft/90 focus:outline-none"
+                  className="flex size-8 max-compact:size-11 cursor-pointer items-center justify-center rounded-control text-[17px] transition-transform duration-120 hover:scale-125 hover:bg-soft/90 focus:bg-soft/90 focus:outline-none"
                 >
                   {emoji}
                 </RadixContextMenu.Item>
@@ -70,7 +71,7 @@ export function ContextMenuItem({
       disabled={disabled}
       onSelect={onSelect}
       className={cn(
-        "flex h-9 cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium select-none",
+        "flex h-9 max-compact:h-11 cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium select-none",
         "transition-colors duration-100 focus:outline-none",
         "data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
         tone === "danger"
@@ -92,6 +93,7 @@ export function DropdownMenuContent({
   className,
   sideOffset = 6,
   align = "end",
+  onCloseAutoFocus,
   quickReactions,
   onQuickReaction,
   children
@@ -99,6 +101,7 @@ export function DropdownMenuContent({
   className?: string;
   sideOffset?: number;
   align?: "start" | "center" | "end";
+  onCloseAutoFocus?: (event: Event) => void;
   quickReactions?: string[];
   onQuickReaction?: (emoji: string) => void;
   children: ReactNode;
@@ -109,20 +112,21 @@ export function DropdownMenuContent({
       <RadixDropdownMenu.Content
         sideOffset={sideOffset}
         align={align}
+        onCloseAutoFocus={onCloseAutoFocus}
         collisionPadding={12}
         className={cn(
-          "dl-anim-popover dl-glass-elevated z-popover min-w-[208px] rounded-panel border border-line p-1.5 text-text focus:outline-none",
+          "dl-anim-popover dl-glass-elevated z-popover min-w-[208px] max-compact:max-w-[calc(100vw-20px)] max-h-[var(--radix-popper-available-height)] overflow-y-auto rounded-panel border border-line p-1.5 text-text focus:outline-none",
           className
         )}
       >
         {onQuickReaction && (
           <>
-            <div className="mb-1 flex items-center justify-between gap-1 px-1 py-0.5">
+            <div className="mb-1 flex items-center justify-between gap-1 max-compact:gap-0.5 px-1 py-0.5">
               {emojis.map((emoji) => (
                 <RadixDropdownMenu.Item
                   key={emoji}
                   onSelect={() => onQuickReaction(emoji)}
-                  className="flex size-8 cursor-pointer items-center justify-center rounded-control text-[17px] transition-transform duration-120 hover:scale-125 hover:bg-soft/90 focus:bg-soft/90 focus:outline-none"
+                  className="flex size-8 max-compact:size-11 cursor-pointer items-center justify-center rounded-control text-[17px] transition-transform duration-120 hover:scale-125 hover:bg-soft/90 focus:bg-soft/90 focus:outline-none"
                 >
                   {emoji}
                 </RadixDropdownMenu.Item>
@@ -155,7 +159,7 @@ export function DropdownMenuItem({
       disabled={disabled}
       onSelect={onSelect}
       className={cn(
-        "flex h-9 cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium select-none",
+        "flex h-9 max-compact:h-11 cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium select-none",
         "transition-colors duration-100 focus:outline-none",
         "data-[disabled]:pointer-events-none data-[disabled]:opacity-40",
         tone === "danger"

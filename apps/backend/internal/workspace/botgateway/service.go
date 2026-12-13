@@ -1724,6 +1724,10 @@ func (s *Service) resolveTrigger(ctx context.Context, value *Auth, event EventRe
 		if value.UserID != "" && (message.ReplyToAuthorID == value.UserID || message.ThreadRootAuthorID == value.UserID) {
 			return true, message, nil
 		}
+		// Quoted recipients in a forwarded message did not address this Bot.
+		if message.Forwarded {
+			return false, nil, nil
+		}
 		for _, raw := range blocks {
 			block, ok := raw.(map[string]any)
 			if ok && block["type"] == "mention" && (block["userId"] == value.UserID || block["userId"] == "all") {

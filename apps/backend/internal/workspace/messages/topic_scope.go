@@ -21,14 +21,17 @@ func (e *TransactionRejection) Unwrap() error { return e.Err }
 // A topic is a scope on the existing message row, not a second message type.
 // Reads require current space, group and topic membership. The ordinary
 // conversation reader deliberately keeps its topic_id IS NULL filter.
-const topicMemberSQL = `EXISTS (
-	SELECT 1 FROM topic_members tm
+const activeTopicReadersSQL = `(
+	SELECT tm.user_id FROM topic_members tm
 	INNER JOIN topics topic ON topic.id = tm.topic_id AND topic.space_id = m.space_id AND topic.conversation_id = m.conversation_id
+	INNER JOIN conversations parent ON parent.id = topic.conversation_id AND parent.space_id = topic.space_id AND parent.type = 'group'
 	INNER JOIN conversation_members cm ON cm.conversation_id = topic.conversation_id AND cm.user_id = tm.user_id AND cm.removed_at IS NULL
 	INNER JOIN space_members sm ON sm.space_id = topic.space_id AND sm.user_id = tm.user_id AND sm.removed_at IS NULL AND sm.role <> 'auditor'
 	INNER JOIN users viewer ON viewer.id = tm.user_id AND viewer.kind = 'human'
-	WHERE tm.topic_id = m.topic_id AND tm.user_id = $4 AND tm.left_at IS NULL
+	WHERE tm.topic_id = m.topic_id AND tm.left_at IS NULL
 )`
+
+const topicMemberSQL = "$4 IN " + activeTopicReadersSQL
 
 func findVisibleMessage(ctx context.Context, q pgQueryer, spaceID, conversationID, messageID, viewerID string) (*MessageRecord, error) {
 	return scanMessage(q.QueryRow(ctx, messageSelect+`

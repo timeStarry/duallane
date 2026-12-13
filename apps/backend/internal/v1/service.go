@@ -20,6 +20,8 @@ import (
 
 	platformstorage "github.com/timestarry/duallane/apps/backend/internal/platform/storage"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/email"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/events"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/mobileruntime"
 )
 
@@ -36,7 +38,6 @@ type EmailCodeSender interface {
 
 type Repository interface {
 	GetBootstrap(ctx context.Context, actorID string, now time.Time) (V1BootstrapResponse, error)
-	SyncDelta(ctx context.Context, actorID string, sinceSeq int64, limit int) (SyncDeltaResponse, error)
 	Search(ctx context.Context, actorID, query, scope string, limit int) (SearchResponse, error)
 	GetOrCreateSavedConversation(ctx context.Context, actorID string, now time.Time) (string, error)
 	CreateGroupConversation(ctx context.Context, actorID string, input CreateGroupInput, now time.Time) (GroupConversationSummary, error)
@@ -46,7 +47,7 @@ type Repository interface {
 	LeaveGroupConversation(ctx context.Context, actorID, conversationID string, now time.Time) error
 	MarkConversationRead(ctx context.Context, actorID, conversationID, messageID string, now time.Time) (ConversationReadResult, error)
 	SendConversationTyping(ctx context.Context, actorID, conversationID, kind, state string, now time.Time) (string, error)
-	EditMessage(ctx context.Context, actorID, messageID, plainText string, now time.Time) error
+	EditMessage(ctx context.Context, actorID, messageID string, edit MessageTextEdit, now time.Time) (MessageEditResult, error)
 	ForwardMessages(ctx context.Context, actorID, targetConversationID string, messageIDs []string, now time.Time) ([]string, error)
 	GetThread(ctx context.Context, actorID, rootMessageID string) (ThreadView, error)
 	ListConversationThreads(ctx context.Context, actorID, conversationID string) ([]ConversationThreadItem, error)
@@ -95,7 +96,12 @@ type Repository interface {
 	UpsertAdminMobileRelease(ctx context.Context, actorID string, rel MobileClientRelease, now time.Time) (MobileClientRelease, error)
 }
 
+type EventReplayer interface {
+	Replay(context.Context, events.ReplayInput) (events.ReplayResult, error)
+}
+
 type Service struct {
+	replay      EventReplayer
 	repo        Repository
 	emailSender EmailCodeSender
 	blobStore   platformstorage.BlobStore
@@ -109,6 +115,11 @@ func NewService(repo Repository) *Service {
 		codeGen: email.GenerateVerificationCode,
 		now:     func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (s *Service) WithEventReplay(replay EventReplayer) *Service {
+	s.replay = replay
+	return s
 }
 
 func (s *Service) WithEmailSender(sender EmailCodeSender) *Service {
@@ -130,13 +141,37 @@ func (s *Service) GetBootstrap(ctx context.Context, actorID string) (V1Bootstrap
 }
 
 func (s *Service) SyncDelta(ctx context.Context, actorID string, sinceSeq int64) (SyncDeltaResponse, error) {
-	if strings.TrimSpace(actorID) == "" {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
 		return SyncDeltaResponse{}, ErrForbidden
 	}
-	if sinceSeq < 0 {
-		sinceSeq = 0
+	if s.replay == nil {
+		return SyncDeltaResponse{}, errors.New("workspace event replay is unavailable")
 	}
-	return s.repo.SyncDelta(ctx, actorID, sinceSeq, 200)
+	// The HTTP adapter uses exactly the same current authorization, projection
+	// and replay window as WebSocket catch-up. Never forward a stored payload.
+	page, err := s.replay.Replay(ctx, events.ReplayInput{
+		ActorID: actorID, LastSeq: max(sinceSeq, 0), Limit: events.DefaultReplayLimit,
+	})
+	if err != nil {
+		var denied *events.Error
+		if errors.As(err, &denied) && (denied.Code == events.CodeAuthRequired || denied.Code == events.CodeIdentityForbidden) {
+			return SyncDeltaResponse{}, ErrForbidden
+		}
+		return SyncDeltaResponse{}, err
+	}
+	result := SyncDeltaResponse{
+		CurrentSeq: page.CurrentSeq, HasMore: page.HasMore, ResetRequired: page.SyncRequired,
+		Events: make([]SyncEvent, 0, len(page.Events)),
+	}
+	for _, event := range page.Events {
+		item := SyncEvent{Seq: event.Seq, Type: event.Type, Payload: event.Payload, CreatedAt: event.CreatedAt}
+		if event.ConversationID != nil {
+			item.ConversationID = *event.ConversationID
+		}
+		result.Events = append(result.Events, item)
+	}
+	return result, nil
 }
 
 func (s *Service) Search(ctx context.Context, actorID, query, scope string) (SearchResponse, error) {
@@ -402,12 +437,14 @@ func dedupeNonEmptyIDs(items []string) []string {
 	return out
 }
 
-func (s *Service) EditMessage(ctx context.Context, actorID, messageID, plainText string) error {
-	trimmed := strings.TrimSpace(plainText)
-	if trimmed == "" || len(trimmed) > 30000 {
-		return ErrInvalidInput
+func (s *Service) EditMessage(ctx context.Context, actorID, messageID string, edit MessageTextEdit) (MessageEditResult, error) {
+	edit.PlainText = strings.TrimSpace(edit.PlainText)
+	if edit.PlainText == "" || len(edit.PlainText) > messages.MaxMessageTextBytes ||
+		!utf8.ValidString(edit.PlainText) || utf8.RuneCountInString(edit.PlainText) > messages.MaxMessageTextCodePoints ||
+		len(edit.Blocks) > len(edit.PlainText) {
+		return MessageEditResult{}, ErrInvalidInput
 	}
-	return s.repo.EditMessage(ctx, actorID, messageID, trimmed, s.now())
+	return s.repo.EditMessage(ctx, actorID, messageID, edit, s.now().UTC())
 }
 
 func (s *Service) ForwardMessages(ctx context.Context, actorID, targetConversationID string, messageIDs []string) ([]string, error) {

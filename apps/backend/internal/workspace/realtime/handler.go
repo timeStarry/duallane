@@ -117,7 +117,8 @@ type inbound struct {
 }
 
 type hello struct {
-	lastSeq int64
+	lastSeq        int64
+	expectedUserID string
 }
 
 type socketError struct {
@@ -207,7 +208,10 @@ func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request)
 				continue
 			}
 			actor, resolveErr := h.actorResolver.ResolveActor(ctx, request)
-			if resolveErr != nil || actor == nil || actor.ID == "" {
+			// The upgrade may have used a newer cookie than the tab's bootstrap.
+			// Reject it before replay, presence registration or any application event.
+			expected := message.hello.expectedUserID
+			if resolveErr != nil || actor == nil || actor.ID == "" || (expected != "" && expected != actor.ID) {
 				if resolveErr == nil {
 					resolveErr = auth.NewError(auth.CodeRequired, auth.MessageRequired, http.StatusUnauthorized)
 				}
@@ -428,9 +432,10 @@ func decodeHello(raw []byte) (*hello, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var envelope struct {
-		Type    string          `json:"type"`
-		Version json.RawMessage `json:"version"`
-		LastSeq json.RawMessage `json:"lastSeq"`
+		Type           string          `json:"type"`
+		Version        json.RawMessage `json:"version"`
+		LastSeq        json.RawMessage `json:"lastSeq"`
+		ExpectedUserID json.RawMessage `json:"expectedUserId"`
 	}
 	if err := decoder.Decode(&envelope); err != nil || envelope.Type != "hello" {
 		return nil, errors.New("invalid hello")
@@ -455,7 +460,13 @@ func decodeHello(raw []byte) (*hello, error) {
 	if lastSeq < 0 {
 		lastSeq = 0
 	}
-	return &hello{lastSeq: lastSeq}, nil
+	var expected string
+	if len(envelope.ExpectedUserID) != 0 {
+		if err := json.Unmarshal(envelope.ExpectedUserID, &expected); err != nil || expected == "" {
+			return nil, errors.New("invalid expected user")
+		}
+	}
+	return &hello{lastSeq: lastSeq, expectedUserID: expected}, nil
 }
 
 func parseJSONInteger(raw []byte) (int64, error) {

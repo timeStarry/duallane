@@ -11,7 +11,6 @@ import {
   Sun,
 } from "lucide-react";
 import type { ThemePreference } from "@duallane/design-tokens";
-import { motion } from "motion/react";
 import { useEmoteStore } from "@/entities/emote/store";
 import {
   extractBotSetupIdFromLocation,
@@ -19,78 +18,78 @@ import {
   inferEntryViewFromLocation,
   inferLaneFromLocation,
   inferMobileViewFromLocation,
+  laneViewChanges,
   useLaneStore,
 } from "@/entities/lane/store";
 import {
   computeGlobalAlertUnreadCount,
+  parseBootstrapPayload,
   useWorkspaceStore,
 } from "@/entities/workspace/store";
-import { apiV1 } from "@/shared/lib/api-v1";
+import { apiV1, ApiClientError } from "@/shared/lib/api-v1";
+import { announceWorkspaceSession, observeWorkspaceSession } from "@/shared/lib/workspace-session";
 import { useFaviconUnreadBadge } from "@/shared/lib/favicon-unread";
-import { extractP2PRoomFromUrl } from "@/shared/lib/p2p-lane";
+import { buildP2PShareUrl, extractP2PRoomFromUrl } from "@/shared/lib/p2p-lane";
 import { useThemeStore } from "@/shared/theme/vibrancy";
-import { BrandLogo, Button, Input, SegmentedControl, TooltipProvider } from "@/shared/ui";
-import { CommandSearchModal } from "@/widgets/CommandSearchModal";
-import { ContactsModal } from "@/widgets/ContactsModal";
-import { MemberProfileModal } from "@/widgets/MemberProfileModal";
-import { ConversationSidebar } from "@/widgets/ConversationSidebar";
-import { EmoteGlobalModals } from "@/widgets/EmoteSystem";
-import { InspectorPane } from "@/widgets/InspectorPane";
-import { PrimaryRail } from "@/widgets/PrimaryRail";
-import { SystemAnnouncementModal } from "@/widgets/SystemAnnouncementModal";
-import { TimelinePane } from "@/widgets/TimelinePane";
+import { BrandLogo, Button, Input, SegmentedControl } from "@/shared/ui";
+import { WorkspaceEmailLogin } from "@/widgets/WorkspaceEmailLogin";
+import { PrivateInviteConfirmation } from "@/widgets/PrivateRoomAction";
 
-const SettingsModal = React.lazy(() =>
-  import("@/widgets/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+const ConversationShell = React.lazy(() => import("./ConversationShell"));
+const LogoutWarning = React.lazy(() =>
+  import("@/widgets/WorkspaceLogoutWarning").then((module) => ({ default: module.WorkspaceLogoutWarning }))
 );
-const MediaLightbox = React.lazy(() =>
-  import("@/widgets/MediaLightbox").then((m) => ({ default: m.MediaLightbox }))
-);
-const SpaceAdminConsole = React.lazy(() =>
-  import("@/widgets/SpaceAdminConsole").then((m) => ({ default: m.SpaceAdminConsole }))
-);
+
+function EntrySessionWarning() {
+  const visible = useWorkspaceStore((s) => Boolean(s.logoutWarning));
+  if (!visible) return null;
+  return (
+    <React.Suspense fallback={<p role="status">正在显示退出结果…</p>}>
+      <LogoutWarning />
+    </React.Suspense>
+  );
+}
 
 export function AppV1() {
-  const {
-    activeLane,
-    entryView,
-    mobileView,
-    setActiveLane,
-    setEntryView,
-    adminConsoleOpen,
-    settingsOpen,
-    pendingBotSetupId,
-    pendingSharedEmotePackId,
-    setPendingSharedEmotePackId,
-    openSettings,
-    lightboxOpen,
-  } = useLaneStore();
+  return (
+    <>
+      <AppView />
+      <PrivateInviteConfirmation />
+    </>
+  );
+}
+
+function AppView() {
+  const activeLane = useLaneStore((state) => state.activeLane);
+  const entryView = useLaneStore((state) => state.entryView);
+  const mobileView = useLaneStore((state) => state.mobileView);
+  const setActiveLane = useLaneStore((state) => state.setActiveLane);
+  const setEntryView = useLaneStore((state) => state.setEntryView);
+  const pendingBotSetupId = useLaneStore((state) => state.pendingBotSetupId);
+  const pendingSharedEmotePackId = useLaneStore((state) => state.pendingSharedEmotePackId);
+  const setPendingSharedEmotePackId = useLaneStore((state) => state.setPendingSharedEmotePackId);
+  const openSettings = useLaneStore((state) => state.openSettings);
   const { preference, setPreference } = useThemeStore();
-  const {
-    isPreviewMode,
-    authStatus,
-    currentUser,
-    conversations,
-    p2pRoom,
-    workspaceAvailability,
-    workspaceStatusMessage,
-    bootstrapWorkspace,
-    acceptInviteAndBootstrap,
-    joinP2PRoom,
-    createP2PRoom,
-  } = useWorkspaceStore();
+  const isPreviewMode = useWorkspaceStore((state) => state.isPreviewMode);
+  const sessionEpoch = useWorkspaceStore((state) => state.sessionEpoch);
+  const authStatus = useWorkspaceStore((state) => state.authStatus);
+  const currentUser = useWorkspaceStore((state) => state.currentUser);
+  const conversations = useWorkspaceStore((state) => state.conversations);
+  const p2pRoom = useWorkspaceStore((state) => state.p2pRoom);
+  const workspaceAvailability = useWorkspaceStore((state) => state.workspaceAvailability);
+  const workspaceStatusMessage = useWorkspaceStore((state) => state.workspaceStatusMessage);
+  const bootstrapWorkspace = useWorkspaceStore((state) => state.bootstrapWorkspace);
+  const acceptInviteAndBootstrap = useWorkspaceStore((state) => state.acceptInviteAndBootstrap);
+  const joinP2PRoom = useWorkspaceStore((state) => state.joinP2PRoom);
+  const createP2PRoom = useWorkspaceStore((state) => state.createP2PRoom);
 
   const isAuthenticated =
     isPreviewMode || (authStatus === "authenticated" && Boolean(currentUser));
-  const globalAlertUnreadCount = isAuthenticated
-    ? computeGlobalAlertUnreadCount(conversations)
-    : 0;
+  const globalAlertUnreadCount = React.useMemo(
+    () => isAuthenticated ? computeGlobalAlertUnreadCount(conversations) : 0,
+    [isAuthenticated, conversations],
+  );
   useFaviconUnreadBadge(globalAlertUnreadCount);
-
-  const isSpaceManager =
-    isPreviewMode ||
-    (authStatus === "authenticated" &&
-      (currentUser?.role === "owner" || currentUser?.role === "admin"));
 
   const [inviteCode, setInviteCode] = useState(() => {
     if (typeof window === "undefined") return "";
@@ -112,20 +111,39 @@ export function AppV1() {
   const [submitting, setSubmitting] = useState(false);
   const [probingBackend, setProbingBackend] = useState(false);
   const [signInMethod, setSignInMethod] = useState<"github" | "email">("github");
-  const [loginEmail, setLoginEmail] = useState("");
-  const [loginChallengeId, setLoginChallengeId] = useState("");
-  const [loginMaskedEmail, setLoginMaskedEmail] = useState("");
-  const [loginCode, setLoginCode] = useState("");
-  const [loginEmailCooldown, setLoginEmailCooldown] = useState(0);
-  const [loginEmailBusy, setLoginEmailBusy] = useState<"" | "send" | "verify">("");
+  const [verifyingLogin, setVerifyingLogin] = useState(false);
 
   useEffect(() => {
-    if (loginEmailCooldown <= 0) return;
-    const timer = setTimeout(() => {
-      setLoginEmailCooldown((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => clearTimeout(timer);
-  }, [loginEmailCooldown]);
+    const stop = observeWorkspaceSession({
+      current: () => {
+        const state = useWorkspaceStore.getState();
+        return state.currentUser && !state.isPreviewMode
+          ? { userId: state.currentUser.id, epoch: state.sessionEpoch }
+          : null;
+      },
+      verify: async (userId) => {
+        try {
+          const state = parseBootstrapPayload(await apiV1.getBootstrap(userId));
+          return state.workspaceEnabled ? state.currentUser?.id === userId : "unavailable";
+        } catch (error) {
+          if (error instanceof ApiClientError && (error.code === "workspace.disabled" || error.status === 403)) return "unavailable";
+          if (error instanceof ApiClientError && error.status === 401) return false;
+          throw error;
+        }
+      },
+      invalidate: (offline, accountChanged) => useWorkspaceStore.getState().invalidateWorkspaceSession(offline, accountChanged),
+    });
+    const unsubscribe = useWorkspaceStore.subscribe((state, prev) => {
+      if (!state.isPreviewMode && state.currentUser &&
+          (prev.isPreviewMode || prev.currentUser?.id !== state.currentUser.id)) {
+        announceWorkspaceSession();
+      }
+    });
+    return () => {
+      unsubscribe();
+      stop();
+    };
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -144,12 +162,25 @@ export function AppV1() {
 
     const syncRouteFromLocation = (forceWorkspaceEntry = false) => {
       const p2p = extractP2PRoomFromUrl();
-      if (p2p) {
-        const currentRoom = useWorkspaceStore.getState().p2pRoom;
-        useLaneStore.setState({ activeLane: "p2p", mobileView: "chat" });
-        if (currentRoom?.roomId === p2p.roomId && currentRoom.shareUrl === window.location.href) {
+      const session = useWorkspaceStore.getState();
+      const ui = useLaneStore.getState();
+      if (!p2p) session.cancelP2PInvite();
+      if (session.p2pAesKey && session.p2pRoom?.shareUrl &&
+          (p2p || /^\/(?:direct|r)\//.test(window.location.pathname))) {
+        // The address must describe the room still in memory, including
+        // during key derivation and while a replacement is awaiting consent.
+        const previous = new URL(session.p2pRoom.shareUrl);
+        const path = ui.activeLane === "workspace" ? (ui.entryView === "entry" && !session.currentUser ? "/" : "/workspace")
+          : ui.mobileView === "list" ? "/direct" : previous.pathname + previous.hash;
+        window.history.replaceState(null, "", path);
+        if (!p2p) return;
+        if (buildP2PShareUrl(p2p.roomId, p2p.keyStr) !== previous.href) {
+          void joinP2PRoom(p2p.roomId, p2p.keyStr);
           return;
         }
+      }
+      if (p2p) {
+        useLaneStore.setState({ ...laneViewChanges(ui.activeLane, "p2p"), activeLane: "p2p", mobileView: "chat" });
         void joinP2PRoom(p2p.roomId, p2p.keyStr);
         return;
       }
@@ -162,6 +193,7 @@ export function AppV1() {
           ? "workspace"
           : inferEntryViewFromLocation(window.location);
       useLaneStore.setState({
+        ...laneViewChanges(useLaneStore.getState().activeLane, nextLane),
         activeLane: nextLane,
         entryView: nextEntryView,
         mobileView: nextMobileView,
@@ -173,10 +205,22 @@ export function AppV1() {
     syncRouteFromLocation(hadOAuthErrorParam);
     void bootstrapWorkspace();
 
-    const handleLocationChange = () => syncRouteFromLocation(false);
+    const handleLocationChange = (event: Event) => {
+      // One history traversal may send both events. The popstate handler
+      // can already have restored the previous URL by the time hashchange runs.
+      if (event instanceof HashChangeEvent && event.newURL && event.newURL !== window.location.href) return;
+      syncRouteFromLocation(false);
+    };
+    const stop = useLaneStore.subscribe((state, previous) => {
+      if (state.activeLane !== previous.activeLane || state.mobileView !== previous.mobileView) {
+        useWorkspaceStore.getState().cancelP2PInvite();
+      }
+    });
     window.addEventListener("popstate", handleLocationChange);
     window.addEventListener("hashchange", handleLocationChange);
     return () => {
+      stop();
+      useWorkspaceStore.getState().cancelP2PInvite();
       window.removeEventListener("popstate", handleLocationChange);
       window.removeEventListener("hashchange", handleLocationChange);
     };
@@ -298,52 +342,6 @@ export function AppV1() {
     window.location.assign(apiV1.getGitHubStartUrl(inviteCode));
   };
 
-  const handleSendLoginEmailCode = async () => {
-    const trimmed = loginEmail.trim();
-    if (!trimmed) {
-      setAuthError("请输入登录邮箱");
-      return;
-    }
-    setAuthError("");
-    setLoginEmailBusy("send");
-    try {
-      const res = await apiV1.sendLoginEmailCode(trimmed);
-      setLoginChallengeId(res.challengeId);
-      setLoginMaskedEmail(res.maskedEmail);
-      setLoginEmailCooldown(60);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "发送验证码失败");
-    } finally {
-      setLoginEmailBusy("");
-    }
-  };
-
-  const handleEmailCodeLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedEmail = loginEmail.trim();
-    const code = loginCode.trim();
-    if (!trimmedEmail || !loginChallengeId) {
-      setAuthError("请先输入邮箱并获取验证码");
-      return;
-    }
-    if (code.length !== 6) {
-      setAuthError("请输入 6 位数字验证码");
-      return;
-    }
-    setAuthError("");
-    setLoginEmailBusy("verify");
-    try {
-      await apiV1.verifyLoginEmail(trimmedEmail, loginChallengeId, code);
-      setLoginCode("");
-      setLoginChallengeId("");
-      await bootstrapWorkspace();
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "验证码登录失败");
-    } finally {
-      setLoginEmailBusy("");
-    }
-  };
-
   const handleInviteQuickAccept = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inviteCode.trim()) return;
@@ -361,6 +359,10 @@ export function AppV1() {
         });
       } else {
         await acceptInviteAndBootstrap(inviteCode);
+      }
+      if (useWorkspaceStore.getState().authStatus === "authenticated") {
+        setInviteCode("");
+        setDevDisplayName("");
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "邀请码验证失败");
@@ -406,7 +408,7 @@ export function AppV1() {
         value={preference}
         onValueChange={(v) => setPreference(v as ThemePreference)}
         options={[
-          { value: "system", label: "系统", icon: <Monitor className="size-3.5 max-narrow:hidden" strokeWidth={1.9} /> },
+          { value: "system", label: "系统", ariaLabel: "跟随系统", icon: <Monitor className="size-3.5 max-narrow:hidden" strokeWidth={1.9} /> },
           { value: "light", label: "浅色", icon: <Sun className="size-3.5 max-narrow:hidden" strokeWidth={1.9} /> },
           { value: "dark", label: "深色", icon: <Moon className="size-3.5 max-narrow:hidden" strokeWidth={1.9} /> },
         ]}
@@ -419,12 +421,14 @@ export function AppV1() {
           aria-label="共享空间登录"
           className="dl-canvas-ambient flex min-h-dvh w-screen flex-col px-6 py-5 max-compact:px-4 max-narrow:px-3 max-narrow:py-3"
         >
-          <header className="mx-auto flex w-full max-w-[880px] flex-wrap items-center justify-between gap-2">
+          <EntrySessionWarning />
+          <header className="dl-entry mx-auto flex w-full max-w-[880px] flex-wrap items-center justify-between gap-2">
             <Button
               type="button"
               variant="ghost"
               size="sm"
               className="gap-1.5 text-dl-text-secondary hover:text-dl-text-primary"
+              disabled={verifyingLogin}
               onClick={() => {
                 setAuthError("");
                 setEntryView("entry", true);
@@ -437,12 +441,9 @@ export function AppV1() {
           </header>
 
           <div className="mx-auto flex w-full max-w-[420px] flex-1 flex-col justify-center py-8 max-narrow:py-5">
-            <motion.section
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.18, ease: "easeOut" }}
+            <section
               aria-labelledby="workspace-signin-title"
-              className="rounded-[20px] border border-dl-border-hairline bg-surface p-8 max-narrow:p-5 shadow-xs space-y-5"
+              className="dl-entry rounded-[20px] border border-dl-border-hairline bg-surface p-8 max-narrow:p-5 shadow-xs space-y-5"
             >
               <div className="space-y-2">
                 <div className="mb-3 flex size-[52px] items-center justify-center rounded-2xl bg-dl-lane-shared/12 text-dl-lane-shared">
@@ -458,6 +459,16 @@ export function AppV1() {
                   登录后进入共享空间
                 </h1>
               </div>
+
+              {workspaceAvailability === "ready" && workspaceStatusMessage && (
+                <div role="status" className="space-y-2 rounded-xl border border-dl-warning/30 bg-dl-warning/10 p-3.5 text-sm">
+                  <p>{workspaceStatusMessage}</p>
+                  <Button size="sm" variant="secondary" className="max-compact:min-h-11"
+                    busy={probingBackend} onClick={() => void handleRetryBackend()}>
+                    重新确认账号
+                  </Button>
+                </div>
+              )}
 
               {showServiceBanner && (
                 <div className="rounded-xl border border-dl-warning/30 bg-dl-warning/10 p-3.5 space-y-2.5 text-xs">
@@ -504,6 +515,7 @@ export function AppV1() {
                   label="登录方式"
                   value={signInMethod}
                   onValueChange={(v) => {
+                    if (verifyingLogin) return;
                     setAuthError("");
                     setSignInMethod(v as "github" | "email");
                   }}
@@ -557,58 +569,10 @@ export function AppV1() {
                     )}
                   </>
                 ) : (
-                  <form onSubmit={handleEmailCodeLogin} className="space-y-2.5">
-                    <div className="flex gap-2">
-                      <Input
-                        type="email"
-                        value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        placeholder="输入登录邮箱"
-                        aria-label="登录邮箱"
-                        aria-describedby="workspace-email-login-help"
-                        className="flex-1"
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        busy={loginEmailBusy === "send"}
-                        disabled={Boolean(loginEmailBusy) || loginEmailCooldown > 0}
-                        className="shrink-0"
-                        onClick={() => void handleSendLoginEmailCode()}
-                      >
-                        {loginEmailCooldown > 0 ? `${loginEmailCooldown}s` : "获取验证码"}
-                      </Button>
-                    </div>
-                    <Input
-                      value={loginCode}
-                      onChange={(e) => setLoginCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                      inputMode="numeric"
-                      maxLength={6}
-                      placeholder="6 位数字验证码"
-                      aria-label="登录验证码"
-                      className="font-mono tracking-[0.2em]"
-                    />
-                    {loginMaskedEmail && loginChallengeId && (
-                      <p role="status" className="text-[11px] text-dl-text-tertiary">
-                        若该邮箱可用于登录，请在 {loginMaskedEmail} 查收验证码。验证码有效期为 10 分钟。
-                      </p>
-                    )}
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      size="lg"
-                      busy={loginEmailBusy === "verify"}
-                      disabled={!loginChallengeId || loginCode.trim().length !== 6}
-                      className="w-full justify-center gap-2 font-semibold"
-                    >
-                      <span>验证并进入共享空间</span>
-                      <ArrowRight className="size-4 shrink-0" strokeWidth={2} />
-                    </Button>
-                    <p id="workspace-email-login-help" className="text-center text-[11px] text-dl-text-tertiary">
-                      请使用已绑定的邮箱。未绑定时可用 GitHub 已验证的主邮箱，收不到验证码时可先通过 GitHub 登录同步邮箱。
-                    </p>
-                  </form>
+                  <WorkspaceEmailLogin key={sessionEpoch} verifying={verifyingLogin} setVerifying={setVerifyingLogin}
+                    onVerified={async () => {
+                      if (useWorkspaceStore.getState().sessionEpoch === sessionEpoch) await bootstrapWorkspace();
+                    }} />
                 )}
               </div>
 
@@ -618,13 +582,14 @@ export function AppV1() {
                   variant="ghost"
                   size="sm"
                   className="w-full justify-center gap-1.5 text-xs text-dl-text-secondary hover:text-dl-text-primary"
+                  disabled={verifyingLogin}
                   onClick={enterDirectSession}
                 >
                   <span>免登录进入私密直连通道</span>
                   <ArrowRight className="size-3.5 shrink-0" strokeWidth={2} />
                 </Button>
               </div>
-            </motion.section>
+            </section>
           </div>
         </main>
       );
@@ -635,14 +600,12 @@ export function AppV1() {
         aria-labelledby="entry-title"
         className="dl-canvas-ambient flex min-h-dvh w-screen flex-col px-6 py-5 max-compact:px-4 max-narrow:px-3.5 max-narrow:py-3.5"
       >
+        <EntrySessionWarning />
         <div className="flex w-full justify-end">
           {themeControl}
         </div>
 
-        <motion.section
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.2, ease: "easeOut" }}
+        <section
           className="mx-auto flex w-full max-w-[880px] flex-1 flex-col justify-center pb-10 pt-4 max-compact:py-6"
         >
           <div className="mb-9 max-w-[660px] max-compact:mb-6">
@@ -711,7 +674,7 @@ export function AppV1() {
                 共享空间
               </strong>
               <span className="max-w-[380px] text-[15px] max-narrow:text-[14px] font-normal leading-[1.55] text-dl-text-secondary">
-                受邀登录加入，与熟人持续会话与共享文件。
+                受邀登录，消息和文件保存在服务器，可跨设备查看。
               </span>
               <span className="mt-auto pt-4 inline-flex items-center gap-2 text-[14px] font-semibold text-dl-lane-shared">
                 <span>进入共享空间</span>
@@ -722,42 +685,19 @@ export function AppV1() {
               </span>
             </Button>
           </div>
-        </motion.section>
+        </section>
       </main>
     );
   }
 
   return (
-    <TooltipProvider delayDuration={240}>
-      <main
-        aria-label="DualLane 工作台"
-        className="dl-canvas-ambient relative flex max-compact:flex-col h-dvh w-screen overflow-hidden text-dl-text-primary"
-      >
-        <PrimaryRail />
-        <ConversationSidebar />
-        <TimelinePane />
-        <InspectorPane />
-        <CommandSearchModal />
-        <ContactsModal />
-        <MemberProfileModal />
-        <EmoteGlobalModals />
-        <SystemAnnouncementModal />
-        {settingsOpen && (
-          <React.Suspense fallback={null}>
-            <SettingsModal />
-          </React.Suspense>
-        )}
-        {lightboxOpen && (
-          <React.Suspense fallback={null}>
-            <MediaLightbox />
-          </React.Suspense>
-        )}
-        {isSpaceManager && adminConsoleOpen && (
-          <React.Suspense fallback={null}>
-            <SpaceAdminConsole />
-          </React.Suspense>
-        )}
+    <React.Suspense fallback={
+      <main role="status" className="dl-canvas-ambient flex h-dvh items-center justify-center gap-3 text-sm text-muted">
+        <BrandLogo size={36} withTile label="DualLane" />
+        正在打开会话…
       </main>
-    </TooltipProvider>
+    }>
+      <ConversationShell />
+    </React.Suspense>
   );
 }

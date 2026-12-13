@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/botaccess"
 	workspaceConversations "github.com/timestarry/duallane/apps/backend/internal/workspace/conversations"
+	workspaceEmail "github.com/timestarry/duallane/apps/backend/internal/workspace/email"
+	workspaceMessages "github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 )
 
 type PGRepository struct {
@@ -426,6 +429,7 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 	memberRows.Close()
 
 	conversations := make([]V1BootstrapConversation, 0, 16)
+	hasSaved := false
 	if canReadConversations {
 		convRows, err := tx.Query(ctx, `
 			WITH user_convs AS (
@@ -435,39 +439,16 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 					c.title,
 					c.avatar_emoji,
 					c.created_at,
-					cm.user_id,
-					coalesce(cm.role, 'member') AS my_group_role,
-					cm.last_read_message_id,
-					cm.last_read_seq,
-					cm.last_read_at,
-					coalesce(cm.notification_level, 'all') AS notification_level
-				FROM conversation_members cm
-				JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
-				WHERE cm.user_id = $2 AND cm.removed_at IS NULL
-					AND NOT EXISTS (
-						SELECT 1
-						FROM conversation_members bot_cm
-						JOIN workspace_agent_bots bot_access ON bot_access.space_id = c.space_id
-							AND bot_access.bot_user_id = bot_cm.user_id
-							AND bot_access.status <> 'deleted'
-						LEFT JOIN workspace_agent_bot_settings bot_settings ON bot_settings.bot_id = bot_access.id
-							AND bot_settings.space_id = c.space_id
-						WHERE c.type = 'direct' AND bot_cm.conversation_id = c.id
-							AND bot_cm.user_id <> cm.user_id
-							AND bot_settings.access_policy IS NOT NULL
-							AND (
-								bot_access.status <> 'active'
-								OR COALESCE(bot_settings.allow_direct = 1, TRUE) = FALSE
-								OR NOT (
-									(bot_settings.access_policy->'direct'->>'audience' = 'owner_only' AND bot_access.owner_user_id = cm.user_id)
-									OR (bot_settings.access_policy->'direct'->>'audience' = 'specified_members'
-										AND (bot_access.owner_user_id = cm.user_id OR EXISTS (
-											SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(bot_settings.access_policy->'direct'->'memberIds') = 'array' THEN bot_settings.access_policy->'direct'->'memberIds' ELSE '[]'::jsonb END) allowed(member_id)
-											WHERE allowed.member_id = cm.user_id)))
-									OR bot_settings.access_policy->'direct'->>'audience' = 'space_members'
-								)
-							)
-					)
+					viewer.user_id,
+					coalesce(viewer.role, 'member') AS my_group_role,
+					viewer.last_read_message_id,
+					viewer.last_read_seq,
+					viewer.last_read_at,
+					coalesce(viewer.notification_level, 'all') AS notification_level
+				FROM conversation_members viewer
+				JOIN conversations c ON c.id = viewer.conversation_id AND c.space_id = $1
+				WHERE viewer.user_id = $2 AND viewer.removed_at IS NULL
+					AND `+botaccess.DirectConversationVisibleSQL+`
 			)
 			SELECT
 				cm.conversation_id,
@@ -476,6 +457,7 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 				cm.avatar_emoji,
 				cm.my_group_role,
 				cm.notification_level,
+				coalesce(latest.id, '') AS last_message_id,
 				CASE
 					WHEN latest.id IS NULL THEN ''
 					WHEN latest.recalled_at IS NOT NULL THEN '消息已撤回'
@@ -569,6 +551,7 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 				&c.AvatarEmoji,
 				&c.MyGroupRole,
 				&c.NotificationLevel,
+				&c.LastMessageID,
 				&c.LastMessagePlainText,
 				&c.LastMessageSenderID,
 				&rawSenderName,
@@ -626,6 +609,7 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 			}
 			c.DisplayTitle = c.Title
 			if c.Type == "saved" {
+				hasSaved = true
 				c.DisplayTitle = "我的收藏"
 			}
 			c.MemberIDs = []string{}
@@ -651,34 +635,6 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 			return V1BootstrapResponse{}, err
 		}
 		convRows.Close()
-
-		hasSaved := false
-		for i := range conversations {
-			if conversations[i].Type == "saved" {
-				hasSaved = true
-				break
-			}
-		}
-		if !hasSaved {
-			if savedID, savedErr := r.GetOrCreateSavedConversation(ctx, actorID, nowUTC); savedErr == nil && savedID != "" {
-				savedConv := V1BootstrapConversation{
-					ID:                savedID,
-					Type:              "saved",
-					Title:             "我的收藏",
-					DisplayTitle:      "我的收藏",
-					NotificationLevel: "all",
-					MemberIDs:         []string{actorID},
-					PinnedMessageIDs:  []string{},
-				}
-				convIndexByID[savedID] = len(conversations)
-				convIDs = append(convIDs, savedID)
-				conversations = append([]V1BootstrapConversation{savedConv}, conversations...)
-				// Rebuild convIndexByID after prepend
-				for idx := range conversations {
-					convIndexByID[conversations[idx].ID] = idx
-				}
-			}
-		}
 
 		if len(convIDs) > 0 {
 			cmRows, err := tx.Query(ctx, `
@@ -723,13 +679,11 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 			pinRows, err := tx.Query(ctx, `
 				SELECT p.conversation_id, p.message_id
 				FROM conversation_pinned_messages p
-				JOIN messages m ON m.id = p.message_id
-				WHERE p.conversation_id = ANY($1)
-					AND m.space_id = $2
-					AND m.deleted_at IS NULL
-					AND m.recalled_at IS NULL
+				JOIN messages m ON m.id = p.message_id AND m.conversation_id = p.conversation_id
+				WHERE p.conversation_id = ANY($3) AND `+visibleMessageSourceSQL+`
+					AND (m.thread_root_id IS NULL OR m.also_send_to_channel)
 				ORDER BY p.created_at DESC
-			`, convIDs, r.spaceID)
+			`, actorID, r.spaceID, convIDs)
 			if err != nil {
 				return V1BootstrapResponse{}, err
 			}
@@ -749,6 +703,24 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 			}
 			pinRows.Close()
 		}
+	}
+
+	// The first login may need a write. Release the read-only snapshot before
+	// acquiring the saved-conversation transaction, even with a one-slot pool.
+	if err := tx.Commit(ctx); err != nil {
+		return V1BootstrapResponse{}, err
+	}
+	if canReadConversations && !hasSaved {
+		savedID, err := r.GetOrCreateSavedConversation(ctx, actorID, nowUTC)
+		if err != nil {
+			return V1BootstrapResponse{}, err
+		}
+		saved := V1BootstrapConversation{
+			ID: savedID, Type: "saved", Title: "个人空间", DisplayTitle: "我的收藏",
+			NotificationLevel: "all", MemberIDs: []string{actorID}, PinnedMessageIDs: []string{},
+			Capabilities: &V1ConversationCapabilities{CanPin: true},
+		}
+		conversations = append([]V1BootstrapConversation{saved}, conversations...)
 	}
 
 	boundEmail, _ := prefs["boundEmail"].(string)
@@ -781,381 +753,8 @@ func (r *PGRepository) GetBootstrap(ctx context.Context, actorID string, now tim
 	}, nil
 }
 
-func (r *PGRepository) SyncDelta(ctx context.Context, actorID string, sinceSeq int64, limit int) (SyncDeltaResponse, error) {
-	var currentSeq int64
-	err := r.pool.QueryRow(ctx, `SELECT coalesce(max(seq), 0) FROM workspace_events WHERE space_id = $1`, r.spaceID).Scan(&currentSeq)
-	if err != nil {
-		return SyncDeltaResponse{}, err
-	}
-
-	rows, err := r.pool.Query(ctx, `
-		SELECT we.seq, we.type, coalesce(we.conversation_id, ''), we.payload_json, we.created_at
-		FROM workspace_events we
-		WHERE we.space_id = $1
-		  AND we.seq > $2
-		  AND (
-			we.conversation_id IS NULL
-			OR EXISTS (
-				SELECT 1 FROM conversation_members cm
-				WHERE cm.conversation_id = we.conversation_id AND cm.user_id = $3 AND cm.removed_at IS NULL
-			)
-		  )
-		  AND NOT EXISTS (
-			SELECT 1
-			FROM conversation_members bot_cm
-			JOIN conversations bot_conversation ON bot_conversation.id = bot_cm.conversation_id AND bot_conversation.type = 'direct'
-			JOIN workspace_agent_bots bot_access ON bot_access.space_id = we.space_id
-				AND bot_access.bot_user_id = bot_cm.user_id
-				AND bot_access.status <> 'deleted'
-			LEFT JOIN workspace_agent_bot_settings bot_settings ON bot_settings.bot_id = bot_access.id
-				AND bot_settings.space_id = we.space_id
-			WHERE bot_cm.conversation_id = we.conversation_id
-				AND bot_cm.user_id <> $3
-				AND bot_settings.access_policy IS NOT NULL
-				AND (bot_access.status <> 'active' OR COALESCE(bot_settings.allow_direct = 1, TRUE) = FALSE OR NOT (
-					(bot_settings.access_policy->'direct'->>'audience' = 'owner_only' AND bot_access.owner_user_id = $3)
-					OR (bot_settings.access_policy->'direct'->>'audience' = 'specified_members' AND (bot_access.owner_user_id = $3 OR EXISTS (
-						SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(bot_settings.access_policy->'direct'->'memberIds') = 'array' THEN bot_settings.access_policy->'direct'->'memberIds' ELSE '[]'::jsonb END) allowed(member_id) WHERE allowed.member_id = $3)))
-					OR bot_settings.access_policy->'direct'->>'audience' = 'space_members'
-				))
-		  )
-		ORDER BY we.seq ASC
-		LIMIT $4
-	`, r.spaceID, sinceSeq, actorID, limit+1)
-	if err != nil {
-		return SyncDeltaResponse{}, err
-	}
-	defer rows.Close()
-
-	events := make([]SyncEvent, 0)
-	for rows.Next() {
-		var seq int64
-		var evType, convID, payloadRaw string
-		var createdAt time.Time
-		if err := rows.Scan(&seq, &evType, &convID, &payloadRaw, &createdAt); err != nil {
-			return SyncDeltaResponse{}, err
-		}
-		payload := map[string]any{}
-		_ = json.Unmarshal([]byte(payloadRaw), &payload)
-		events = append(events, SyncEvent{
-			Seq:            seq,
-			Type:           evType,
-			ConversationID: convID,
-			Payload:        payload,
-			CreatedAt:      createdAt.UTC().Format(time.RFC3339Nano),
-		})
-	}
-	hasMore := false
-	if len(events) > limit {
-		hasMore = true
-		events = events[:limit]
-	}
-	return SyncDeltaResponse{
-		CurrentSeq:    currentSeq,
-		HasMore:       hasMore,
-		ResetRequired: sinceSeq > currentSeq,
-		Events:        events,
-	}, rows.Err()
-}
-
-func escapeLikePattern(s string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		`%`, `\%`,
-		`_`, `\_`,
-	).Replace(s)
-}
-
-func (r *PGRepository) Search(ctx context.Context, actorID, query, scope string, limit int) (SearchResponse, error) {
-	return r.SearchWithOptions(ctx, actorID, SearchOptions{
-		Query: query,
-		Scope: scope,
-		Limit: limit,
-	})
-}
-
-func (r *PGRepository) SearchWithOptions(ctx context.Context, actorID string, opts SearchOptions) (SearchResponse, error) {
-	resp := SearchResponse{
-		Messages: []SearchMessageHit{},
-		Files:    []SearchFileHit{},
-	}
-	query := strings.TrimSpace(opts.Query)
-	scope := strings.TrimSpace(opts.Scope)
-	if scope == "" {
-		scope = "all"
-	}
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	if limit > 50 {
-		limit = 50
-	}
-	offset := opts.Offset
-	if offset < 0 {
-		return SearchResponse{}, fmt.Errorf("%w: offset 不能为负数", ErrInvalidInput)
-	}
-	conversationID := strings.TrimSpace(opts.ConversationID)
-	senderID := strings.TrimSpace(opts.SenderID)
-	likePattern := "%" + escapeLikePattern(query) + "%"
-
-	if scope == "all" || scope == "messages" {
-		args := []any{actorID, r.spaceID}
-		whereClauses := []string{
-			"m.space_id = $2",
-			"m.deleted_at IS NULL",
-			"m.recalled_at IS NULL",
-			"m.topic_id IS NULL",
-			`NOT EXISTS (
-				SELECT 1 FROM message_hidden_states h
-				WHERE h.message_id = m.id AND h.user_id = $1
-			)`,
-			`NOT EXISTS (
-				SELECT 1
-				FROM conversation_members bot_cm
-				JOIN conversations bot_conversation ON bot_conversation.id = bot_cm.conversation_id AND bot_conversation.type = 'direct'
-				JOIN workspace_agent_bots bot_access ON bot_access.space_id = m.space_id
-					AND bot_access.bot_user_id = bot_cm.user_id
-					AND bot_access.status <> 'deleted'
-				LEFT JOIN workspace_agent_bot_settings bot_settings ON bot_settings.bot_id = bot_access.id
-					AND bot_settings.space_id = m.space_id
-				WHERE bot_cm.conversation_id = m.conversation_id
-					AND bot_cm.user_id <> $1
-					AND bot_settings.access_policy IS NOT NULL
-					AND (bot_access.status <> 'active' OR COALESCE(bot_settings.allow_direct = 1, TRUE) = FALSE OR NOT (
-						(bot_settings.access_policy->'direct'->>'audience' = 'owner_only' AND bot_access.owner_user_id = $1)
-						OR (bot_settings.access_policy->'direct'->>'audience' = 'specified_members' AND (bot_access.owner_user_id = $1 OR EXISTS (
-							SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(bot_settings.access_policy->'direct'->'memberIds') = 'array' THEN bot_settings.access_policy->'direct'->'memberIds' ELSE '[]'::jsonb END) allowed(member_id) WHERE allowed.member_id = $1)))
-						OR bot_settings.access_policy->'direct'->>'audience' = 'space_members'
-					))
-			)`,
-		}
-		if conversationID != "" {
-			args = append(args, conversationID)
-			whereClauses = append(whereClauses, fmt.Sprintf("m.conversation_id = $%d", len(args)))
-		}
-		if senderID != "" {
-			args = append(args, senderID)
-			whereClauses = append(whereClauses, fmt.Sprintf("m.author_id = $%d", len(args)))
-		}
-		if query != "" {
-			args = append(args, query, likePattern)
-			qIdx := len(args) - 1
-			lIdx := len(args)
-			whereClauses = append(whereClauses, fmt.Sprintf(`(
-				to_tsvector('simple', coalesce(m.plain_text, '')) @@ plainto_tsquery('simple', $%d)
-				OR m.plain_text ILIKE $%d ESCAPE '\'
-			)`, qIdx, lIdx))
-		}
-		args = append(args, limit, offset)
-		limitIdx := len(args) - 1
-		offsetIdx := len(args)
-
-		msgSQL := fmt.Sprintf(`
-			SELECT
-				m.id,
-				m.conversation_id,
-				coalesce(m.thread_root_id, ''),
-				coalesce(m.author_id, ''),
-				coalesce(
-					NULLIF(ur.remark, ''),
-					NULLIF(u.nickname, ''),
-					NULLIF(u.display_name, ''),
-					NULLIF(u.github_login, ''),
-					''
-				) AS author_name,
-				m.plain_text,
-				m.created_at
-			FROM messages m
-			JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 AND cm.removed_at IS NULL
-			LEFT JOIN users u ON u.id = m.author_id
-			LEFT JOIN user_remarks ur ON ur.owner_user_id = $1 AND ur.target_user_id = m.author_id
-			WHERE %s
-			ORDER BY m.created_at DESC, m.id DESC
-			LIMIT $%d OFFSET $%d
-		`, strings.Join(whereClauses, "\n\t\t\t  AND "), limitIdx, offsetIdx)
-
-		rows, err := r.pool.Query(ctx, msgSQL, args...)
-		if err != nil {
-			return SearchResponse{}, err
-		}
-		for rows.Next() {
-			var hit SearchMessageHit
-			var createdAt time.Time
-			if err := rows.Scan(&hit.ID, &hit.ConversationID, &hit.ThreadRootID, &hit.AuthorID, &hit.AuthorName, &hit.PlainText, &createdAt); err != nil {
-				rows.Close()
-				return SearchResponse{}, err
-			}
-			hit.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-			resp.Messages = append(resp.Messages, hit)
-		}
-		rows.Close()
-	}
-
-	if scope == "all" || scope == "files" {
-		if conversationID != "" {
-			mediaResp, err := r.searchConversationFiles(ctx, actorID, conversationID, query, likePattern, limit, offset)
-			if err != nil {
-				return SearchResponse{}, err
-			}
-			resp.Files = mediaResp
-		} else {
-			args := []any{r.spaceID, actorID}
-			nameClause := ""
-			if query != "" {
-				args = append(args, likePattern)
-				nameClause = fmt.Sprintf(`AND a.file_name ILIKE $%d ESCAPE '\'`, len(args))
-			}
-			args = append(args, limit, offset)
-			limitIdx := len(args) - 1
-			offsetIdx := len(args)
-
-			fileSQL := fmt.Sprintf(`
-				SELECT
-					a.id,
-					a.file_name,
-					a.mime_type,
-					a.byte_size,
-					coalesce(direct_src.conversation_id, linked_msg.conversation_id, a.conversation_id, ''),
-					coalesce(direct_src.id, linked_msg.message_id, ''),
-					a.width,
-					a.height,
-					coalesce(a.thumb_hash, ''),
-					a.created_at
-				FROM attachments a
-				LEFT JOIN messages direct_src
-					ON a.source_message_id IS NOT NULL
-					AND direct_src.id = a.source_message_id
-					AND direct_src.space_id = a.space_id
-					AND direct_src.topic_id IS NULL
-					AND direct_src.deleted_at IS NULL
-					AND direct_src.recalled_at IS NULL
-					AND NOT EXISTS (
-						SELECT 1 FROM message_hidden_states h
-						WHERE h.message_id = direct_src.id AND h.user_id = $2
-					)
-					AND EXISTS (
-						SELECT 1 FROM conversation_members dcm
-						WHERE dcm.conversation_id = direct_src.conversation_id
-						  AND dcm.user_id = $2
-						  AND dcm.removed_at IS NULL
-					)
-				LEFT JOIN LATERAL (
-					SELECT m.id AS message_id, m.conversation_id AS conversation_id
-					FROM message_attachments ma
-					INNER JOIN messages m ON m.id = ma.message_id
-					INNER JOIN conversation_members mcm
-						ON mcm.conversation_id = m.conversation_id
-						AND mcm.user_id = $2
-						AND mcm.removed_at IS NULL
-					WHERE ma.attachment_id = a.id
-					  AND m.space_id = a.space_id
-					  AND m.topic_id IS NULL
-					  AND m.deleted_at IS NULL
-					  AND m.recalled_at IS NULL
-					  AND NOT EXISTS (
-						SELECT 1 FROM message_hidden_states h
-						WHERE h.message_id = m.id AND h.user_id = $2
-					  )
-					ORDER BY
-						CASE WHEN a.conversation_id IS NOT NULL AND m.conversation_id = a.conversation_id THEN 0 ELSE 1 END,
-						m.created_at DESC,
-						m.id DESC
-					LIMIT 1
-				) linked_msg ON TRUE
-				WHERE a.space_id = $1
-				  AND a.status = 'available'
-				  %s
-				  AND (
-					a.visibility = 'space'
-					OR a.uploader_id = $2
-					OR direct_src.id IS NOT NULL
-					OR linked_msg.message_id IS NOT NULL
-					OR (a.conversation_id IS NOT NULL AND EXISTS (
-						SELECT 1 FROM conversation_members cm
-						WHERE cm.conversation_id = a.conversation_id AND cm.user_id = $2 AND cm.removed_at IS NULL
-					))
-				  )
-				  AND NOT EXISTS (
-					SELECT 1
-					FROM conversation_members bot_cm
-					JOIN conversations bot_conversation ON bot_conversation.id = bot_cm.conversation_id AND bot_conversation.type = 'direct'
-					JOIN workspace_agent_bots bot_access ON bot_access.space_id = a.space_id
-						AND bot_access.bot_user_id = bot_cm.user_id
-						AND bot_access.status <> 'deleted'
-					LEFT JOIN workspace_agent_bot_settings bot_settings ON bot_settings.bot_id = bot_access.id
-						AND bot_settings.space_id = a.space_id
-					WHERE bot_cm.conversation_id = COALESCE(direct_src.conversation_id, linked_msg.conversation_id, a.conversation_id)
-						AND bot_cm.user_id <> $2
-						AND bot_settings.access_policy IS NOT NULL
-						AND (bot_access.status <> 'active' OR COALESCE(bot_settings.allow_direct = 1, TRUE) = FALSE OR NOT (
-							(bot_settings.access_policy->'direct'->>'audience' = 'owner_only' AND bot_access.owner_user_id = $2)
-							OR (bot_settings.access_policy->'direct'->>'audience' = 'specified_members' AND (bot_access.owner_user_id = $2 OR EXISTS (
-								SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(bot_settings.access_policy->'direct'->'memberIds') = 'array' THEN bot_settings.access_policy->'direct'->'memberIds' ELSE '[]'::jsonb END) allowed(member_id) WHERE allowed.member_id = $2)))
-							OR bot_settings.access_policy->'direct'->>'audience' = 'space_members'
-						))
-				  )
-				ORDER BY a.created_at DESC, a.id DESC
-				LIMIT $%d OFFSET $%d
-			`, nameClause, limitIdx, offsetIdx)
-
-			rows, err := r.pool.Query(ctx, fileSQL, args...)
-			if err != nil {
-				return SearchResponse{}, err
-			}
-			for rows.Next() {
-				var hit SearchFileHit
-				var createdAt time.Time
-				if err := rows.Scan(&hit.ID, &hit.FileName, &hit.MIMEType, &hit.ByteSize, &hit.ConversationID, &hit.SourceMessageID, &hit.Width, &hit.Height, &hit.ThumbHash, &createdAt); err != nil {
-					rows.Close()
-					return SearchResponse{}, err
-				}
-				hit.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-				resp.Files = append(resp.Files, hit)
-			}
-			rows.Close()
-		}
-	}
-
-	return resp, nil
-}
-
 func (r *PGRepository) checkConversationAccessibleTx(ctx context.Context, tx pgx.Tx, actorID, conversationID string) error {
-	var allowed bool
-	err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM conversation_members cm
-			JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
-			WHERE cm.conversation_id = $2
-			  AND cm.user_id = $3
-			  AND cm.removed_at IS NULL
-			  AND NOT EXISTS (
-				SELECT 1
-				FROM conversation_members bot_cm
-				JOIN workspace_agent_bots bot_access ON bot_access.space_id = c.space_id
-					AND bot_access.bot_user_id = bot_cm.user_id
-					AND bot_access.status <> 'deleted'
-				LEFT JOIN workspace_agent_bot_settings bot_settings ON bot_settings.bot_id = bot_access.id
-					AND bot_settings.space_id = c.space_id
-				WHERE c.type = 'direct' AND bot_cm.conversation_id = c.id
-					AND bot_cm.user_id <> cm.user_id
-					AND bot_settings.access_policy IS NOT NULL
-					AND (
-						bot_access.status <> 'active'
-						OR COALESCE(bot_settings.allow_direct = 1, TRUE) = FALSE
-						OR NOT (
-							(bot_settings.access_policy->'direct'->>'audience' = 'owner_only' AND bot_access.owner_user_id = cm.user_id)
-							OR (bot_settings.access_policy->'direct'->>'audience' = 'specified_members'
-								AND (bot_access.owner_user_id = cm.user_id OR EXISTS (
-									SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(bot_settings.access_policy->'direct'->'memberIds') = 'array' THEN bot_settings.access_policy->'direct'->'memberIds' ELSE '[]'::jsonb END) allowed(member_id)
-									WHERE allowed.member_id = cm.user_id)))
-							OR bot_settings.access_policy->'direct'->>'audience' = 'space_members'
-						)
-					)
-			  )
-		)
-	`, r.spaceID, conversationID, actorID).Scan(&allowed)
+	allowed, err := botaccess.ConversationAccessible(ctx, tx, r.spaceID, actorID, conversationID)
 	if err != nil {
 		return err
 	}
@@ -1165,219 +764,39 @@ func (r *PGRepository) checkConversationAccessibleTx(ctx context.Context, tx pgx
 	return nil
 }
 
-func (r *PGRepository) searchConversationFiles(ctx context.Context, actorID, conversationID, query, likePattern string, limit, offset int) ([]SearchFileHit, error) {
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, conversationID); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return []SearchFileHit{}, nil
-		}
-		return nil, err
-	}
-
-	args := []any{r.spaceID, conversationID, actorID}
-	nameClause := ""
-	if query != "" {
-		args = append(args, likePattern)
-		nameClause = fmt.Sprintf(`AND a.file_name ILIKE $%d ESCAPE '\'`, len(args))
-	}
-	args = append(args, limit, offset)
-	limitIdx := len(args) - 1
-	offsetIdx := len(args)
-
-	rows, err := tx.Query(ctx, fmt.Sprintf(`
-		SELECT
-			a.id,
-			a.file_name,
-			a.mime_type,
-			a.byte_size,
-			$2::text AS conversation_id,
-			ref.id AS source_message_id,
-			a.width,
-			a.height,
-			coalesce(a.thumb_hash, ''),
-			ref.created_at
-		FROM attachments a
-		JOIN LATERAL (
-			SELECT m.id, m.created_at
-			FROM messages m
-			WHERE m.space_id = $1
-			  AND m.conversation_id = $2
-			  AND m.deleted_at IS NULL
-			  AND m.recalled_at IS NULL
-			  AND m.topic_id IS NULL
-			  AND NOT EXISTS (
-				SELECT 1 FROM message_hidden_states h
-				WHERE h.message_id = m.id AND h.user_id = $3
-			  )
-			  AND (
-				m.id = a.source_message_id
-				OR EXISTS (
-					SELECT 1 FROM message_attachments ma
-					WHERE ma.message_id = m.id AND ma.attachment_id = a.id
-				)
-			  )
-			ORDER BY m.created_at DESC, m.id DESC
-			LIMIT 1
-		) ref ON TRUE
-		WHERE a.space_id = $1
-		  AND a.status = 'available'
-		  %s
-		ORDER BY ref.created_at DESC, a.created_at DESC, a.id DESC
-		LIMIT $%d OFFSET $%d
-	`, nameClause, limitIdx, offsetIdx), args...)
-	if err != nil {
-		return nil, err
-	}
-	items := []SearchFileHit{}
-	for rows.Next() {
-		var hit SearchFileHit
-		var createdAt time.Time
-		if err := rows.Scan(&hit.ID, &hit.FileName, &hit.MIMEType, &hit.ByteSize, &hit.ConversationID, &hit.SourceMessageID, &hit.Width, &hit.Height, &hit.ThumbHash, &createdAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		hit.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-		items = append(items, hit)
-	}
-	rows.Close()
-	return items, rows.Err()
-}
-
-func (r *PGRepository) ListConversationMedia(ctx context.Context, actorID, conversationID, kind string, limit, offset int) (ConversationMediaResponse, error) {
-	switch kind {
-	case "", "all":
-		kind = "all"
-	case "image", "file":
-	default:
-		return ConversationMediaResponse{}, fmt.Errorf("%w: invalid media kind", ErrInvalidInput)
-	}
-	if limit <= 0 {
-		limit = 30
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	if offset < 0 {
-		return ConversationMediaResponse{}, fmt.Errorf("%w: offset 不能为负数", ErrInvalidInput)
-	}
-
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return ConversationMediaResponse{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, conversationID); err != nil {
-		return ConversationMediaResponse{}, err
-	}
-
-	rows, err := tx.Query(ctx, `
-		SELECT
-			a.id,
-			a.file_name,
-			a.mime_type,
-			a.byte_size,
-			$2::text AS conversation_id,
-			ref.id AS source_message_id,
-			a.width,
-			a.height,
-			coalesce(a.thumb_hash, ''),
-			ref.created_at
-		FROM attachments a
-		JOIN LATERAL (
-			SELECT m.id, m.created_at
-			FROM messages m
-			WHERE m.space_id = $1
-			  AND m.conversation_id = $2
-			  AND m.deleted_at IS NULL
-			  AND m.recalled_at IS NULL
-			  AND m.topic_id IS NULL
-			  AND NOT EXISTS (
-				SELECT 1 FROM message_hidden_states h
-				WHERE h.message_id = m.id AND h.user_id = $3
-			  )
-			  AND (
-				m.id = a.source_message_id
-				OR EXISTS (
-					SELECT 1 FROM message_attachments ma
-					WHERE ma.message_id = m.id AND ma.attachment_id = a.id
-				)
-			  )
-			ORDER BY m.created_at DESC, m.id DESC
-			LIMIT 1
-		) ref ON TRUE
-		WHERE a.space_id = $1
-		  AND a.status = 'available'
-		  AND (
-			$4 = 'all'
-			OR ($4 = 'image' AND a.mime_type LIKE 'image/%')
-			OR ($4 = 'file' AND a.mime_type NOT LIKE 'image/%')
-		  )
-		ORDER BY ref.created_at DESC, a.created_at DESC, a.id DESC
-		LIMIT $5 OFFSET $6
-	`, r.spaceID, conversationID, actorID, kind, limit+1, offset)
-	if err != nil {
-		return ConversationMediaResponse{}, err
-	}
-
-	items := make([]SearchFileHit, 0, limit)
-	hasMore := false
-	for rows.Next() {
-		var hit SearchFileHit
-		var createdAt time.Time
-		if err := rows.Scan(&hit.ID, &hit.FileName, &hit.MIMEType, &hit.ByteSize, &hit.ConversationID, &hit.SourceMessageID, &hit.Width, &hit.Height, &hit.ThumbHash, &createdAt); err != nil {
-			rows.Close()
-			return ConversationMediaResponse{}, err
-		}
-		if len(items) == limit {
-			hasMore = true
-			continue
-		}
-		hit.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-		items = append(items, hit)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return ConversationMediaResponse{}, err
-	}
-	rows.Close()
-	return ConversationMediaResponse{
-		Items:   items,
-		HasMore: hasMore,
-	}, nil
-}
-
 func (r *PGRepository) GetOrCreateSavedConversation(ctx context.Context, actorID string, now time.Time) (string, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// The snapshot that triggered creation is no longer authoritative. Lock
+	// the current membership so removal and concurrent first logins serialize.
+	var authorizedID string
+	err = tx.QueryRow(ctx, `
+		SELECT sm.user_id FROM space_members sm
+		JOIN users u ON u.id = sm.user_id AND u.kind = 'human'
+		WHERE sm.space_id = $1 AND sm.user_id = $2 AND sm.removed_at IS NULL
+		  AND sm.role IN ('owner', 'admin', 'member')
+		FOR UPDATE OF sm
+	`, r.spaceID, actorID).Scan(&authorizedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+
 	directKey := "saved:" + actorID
 	var id string
-	err := r.pool.QueryRow(ctx, `
-		SELECT c.id
-		FROM conversations c
-		WHERE c.space_id = $1
-		  AND (
-			c.direct_key = $2
-			OR (
-				c.type = 'saved'
-				AND EXISTS (
-					SELECT 1 FROM conversation_members cm
-					WHERE cm.conversation_id = c.id AND cm.user_id = $3 AND cm.removed_at IS NULL
-				)
-			)
-		  )
-		ORDER BY CASE WHEN c.direct_key = $2 THEN 0 ELSE 1 END, c.created_at ASC
+	err = tx.QueryRow(ctx, `
+		SELECT c.id FROM conversations c
+		JOIN conversation_members cm ON cm.conversation_id = c.id
+		WHERE c.space_id = $1 AND c.type = 'saved'
+		  AND cm.user_id = $2 AND cm.removed_at IS NULL
+		ORDER BY CASE WHEN c.direct_key = $3 THEN 0 ELSE 1 END, c.created_at, c.id
 		LIMIT 1
-	`, r.spaceID, directKey, actorID).Scan(&id)
+	`, r.spaceID, actorID, directKey).Scan(&id)
 	if err == nil {
 		return id, nil
 	}
@@ -1386,30 +805,22 @@ func (r *PGRepository) GetOrCreateSavedConversation(ctx context.Context, actorID
 	}
 
 	id = randomID("conv")
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	_, err = tx.Exec(ctx, `
+	result, err := tx.Exec(ctx, `
 		INSERT INTO conversations (id, space_id, type, title, direct_key, created_by, created_at)
 		VALUES ($1, $2, 'saved', '个人空间', $3, $4, $5)
 		ON CONFLICT (space_id, direct_key) DO NOTHING
-	`, id, r.spaceID, directKey, actorID, now)
+	`, id, r.spaceID, directKey, authorizedID, now)
 	if err != nil {
 		return "", err
 	}
-	err = tx.QueryRow(ctx, `SELECT id FROM conversations WHERE space_id = $1 AND direct_key = $2`, r.spaceID, directKey).Scan(&id)
-	if err != nil {
-		return "", err
+	// A reserved key without an active membership never grants access.
+	if result.RowsAffected() != 1 {
+		return "", ErrForbidden
 	}
-	_, err = tx.Exec(ctx, `
+	if _, err = tx.Exec(ctx, `
 		INSERT INTO conversation_members (conversation_id, user_id, role, joined_at)
 		VALUES ($1, $2, 'owner', $3)
-		ON CONFLICT (conversation_id, user_id) DO NOTHING
-	`, id, actorID, now)
-	if err != nil {
+	`, id, authorizedID, now); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1418,14 +829,48 @@ func (r *PGRepository) GetOrCreateSavedConversation(ctx context.Context, actorID
 	return id, nil
 }
 
-func (r *PGRepository) EditMessage(ctx context.Context, actorID, messageID, plainText string, now time.Time) error {
+func (r *PGRepository) EditMessage(ctx context.Context, actorID, messageID string, edit MessageTextEdit, now time.Time) (MessageEditResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return MessageEditResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	blocks := []map[string]any{{"type": "text", "text": plainText}}
+	var convID string
+	var stored []byte
+	var editedAt *time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT m.conversation_id, m.content_json, m.edited_at
+		FROM messages m
+		JOIN conversation_members cm ON cm.conversation_id = m.conversation_id
+			AND cm.user_id = $3 AND cm.removed_at IS NULL
+		WHERE m.space_id = $1 AND m.id = $2 AND m.author_id = $3
+		  AND m.topic_id IS NULL AND m.deleted_at IS NULL AND m.recalled_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden_states h WHERE h.message_id=m.id AND h.user_id=$3)
+		FOR UPDATE OF m FOR SHARE OF cm
+	`, r.spaceID, messageID, actorID).Scan(&convID, &stored, &editedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return MessageEditResult{}, ErrForbidden
+	}
+	if err != nil {
+		return MessageEditResult{}, err
+	}
+	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, convID); err != nil {
+		return MessageEditResult{}, err
+	}
+	if !edit.matches(editedAt) {
+		return MessageEditResult{}, ErrMessageChanged
+	}
+	// A clock adjustment or two edits in one PostgreSQL microsecond must
+	// still produce distinct versions on the wire and in the event stream.
+	now = now.UTC().Truncate(time.Microsecond)
+	if editedAt != nil && !now.After(*editedAt) {
+		now = editedAt.UTC().Add(time.Microsecond)
+	}
+	blocks, err := textEditBlocks(stored, edit)
+	if err != nil {
+		return MessageEditResult{}, err
+	}
 	attRows, err := tx.Query(ctx, `
 		SELECT attachment_id
 		FROM message_attachments
@@ -1433,32 +878,34 @@ func (r *PGRepository) EditMessage(ctx context.Context, actorID, messageID, plai
 		ORDER BY attachment_id ASC
 	`, messageID)
 	if err != nil {
-		return err
+		return MessageEditResult{}, err
 	}
 	for attRows.Next() {
 		var attID string
 		if scanErr := attRows.Scan(&attID); scanErr != nil {
 			attRows.Close()
-			return scanErr
+			return MessageEditResult{}, scanErr
 		}
 		if strings.TrimSpace(attID) != "" {
-			blocks = append(blocks, map[string]any{"type": "attachment", "attachmentId": attID})
+			blocks = append(blocks, workspaceMessages.Block{Type: "attachment", AttachmentID: attID})
 		}
 	}
 	if err := attRows.Err(); err != nil {
 		attRows.Close()
-		return err
+		return MessageEditResult{}, err
 	}
 	attRows.Close()
 
-	contentObj := map[string]any{
-		"format":    "duallane.message+json;v=1",
-		"plainText": plainText,
-		"blocks":    blocks,
+	plainText := workspaceMessages.ProjectPlainText(blocks)
+	if plainText == "" {
+		plainText = edit.PlainText
 	}
-	contentJSON, _ := json.Marshal(contentObj)
+	contentObj := workspaceMessages.Content{Format: workspaceMessages.MessageContentFormat, PlainText: plainText, Blocks: blocks}
+	contentJSON, err := json.Marshal(contentObj)
+	if err != nil {
+		return MessageEditResult{}, err
+	}
 
-	var convID string
 	var createdAt time.Time
 	err = tx.QueryRow(ctx, `
 		UPDATE messages
@@ -1468,9 +915,9 @@ func (r *PGRepository) EditMessage(ctx context.Context, actorID, messageID, plai
 	`, plainText, string(contentJSON), now.UTC(), r.spaceID, messageID, actorID).Scan(&convID, &createdAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrForbidden
+			return MessageEditResult{}, ErrForbidden
 		}
-		return err
+		return MessageEditResult{}, err
 	}
 
 	if err := emitWorkspaceEventTx(ctx, tx, r.spaceID, actorID, convID, "message.edited", "message", messageID, map[string]any{
@@ -1483,13 +930,16 @@ func (r *PGRepository) EditMessage(ctx context.Context, actorID, messageID, plai
 			"plainText":      plainText,
 			"content":        contentObj,
 			"createdAt":      createdAt.UTC().Format(time.RFC3339Nano),
-			"editedAt":       now.UTC().Format(time.RFC3339Nano),
+			"editedAt":       workspaceMessages.FormatEditedAt(&now),
 		},
 	}, now); err != nil {
-		return err
+		return MessageEditResult{}, err
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return MessageEditResult{}, err
+	}
+	return MessageEditResult{PlainText: plainText, EditedAt: now}, nil
 }
 
 func (r *PGRepository) ListBotConversations(ctx context.Context, botID, botUserID string) ([]BotConversationSummary, error) {
@@ -1659,37 +1109,94 @@ func (r *PGRepository) ListBotConversations(ctx context.Context, botID, botUserI
 	return items, rows.Err()
 }
 
-func (r *PGRepository) ForwardMessages(ctx context.Context, actorID, targetConversationID string, messageIDs []string, now time.Time) ([]string, error) {
-	var isMember bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 AND removed_at IS NULL
-		)
-	`, targetConversationID, actorID).Scan(&isMember)
-	if err != nil || !isMember {
-		return nil, ErrForbidden
+// Use the ordinary message lock before taking any source or thread row locks.
+// Opposite-direction forwards may each expire the other's source, so lock
+// every involved conversation in the same order before copying either batch.
+func (r *PGRepository) lockMessageWrites(ctx context.Context, tx pgx.Tx, actorID, targetID string, sourceIDs []string) error {
+	ids := []string{targetID}
+	if len(sourceIDs) > 0 {
+		if err := tx.QueryRow(ctx, visibleConversationsSQL+`
+			SELECT ARRAY(
+				SELECT m.conversation_id FROM messages m
+				JOIN visible_conversations vc ON vc.id = m.conversation_id
+				WHERE m.id = ANY($3::text[]) AND `+visibleMessageSourceSQL+`
+				UNION SELECT $4::text
+				ORDER BY 1
+			)
+		`, actorID, r.spaceID, sourceIDs, targetID).Scan(&ids); err != nil {
+			return err
+		}
 	}
+	messages := workspaceMessages.NewPGTransaction(tx)
+	for _, id := range ids {
+		if err := messages.Lock(ctx, "workspace:conversation:"+r.spaceID+":"+id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
+// Run once after all copies and links exist. Even newly inserted rows may
+// expire in an oversized batch or a late write, so only publish survivors.
+func (r *PGRepository) retainMessageWrites(ctx context.Context, tx pgx.Tx, conversationID string, ids []string, now time.Time) ([]string, error) {
+	messages := workspaceMessages.NewPGTransaction(tx)
+	conversation, err := messages.GetConversation(ctx, r.spaceID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conversation == nil {
+		return nil, ErrNotFound
+	}
+	if err := messages.EnforceRetention(ctx, r.spaceID, conversationID, conversation.RetentionCount, now); err != nil {
+		return nil, err
+	}
+	var retained []string
+	err = tx.QueryRow(ctx, `
+		SELECT ARRAY(SELECT id FROM messages
+			WHERE space_id = $1 AND conversation_id = $2 AND id = ANY($3::text[]) AND deleted_at IS NULL
+			ORDER BY id)
+	`, r.spaceID, conversationID, ids).Scan(&retained)
+	return retained, err
+}
+
+func (r *PGRepository) ForwardMessages(ctx context.Context, actorID, targetConversationID string, messageIDs []string, now time.Time) ([]string, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	created := make([]string, 0, len(messageIDs))
-	for _, srcID := range messageIDs {
+	if err := r.lockMessageWrites(ctx, tx, actorID, targetConversationID, messageIDs); err != nil {
+		return nil, err
+	}
+	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, targetConversationID); err != nil {
+		return nil, err
+	}
+
+	// History and retention break timestamp ties by ID. Assign independent
+	// random IDs in that order without changing the common send time.
+	created := make([]string, len(messageIDs))
+	for i := range created {
+		created[i] = randomID("msg")
+	}
+	sort.Strings(created)
+	for i, srcID := range messageIDs {
 		var plainText, contentJSON, origAuthor string
-		err := tx.QueryRow(ctx, `
+		err := tx.QueryRow(ctx, visibleConversationsSQL+`
 			SELECT m.plain_text, m.content_json, coalesce(u.display_name, '成员')
 			FROM messages m
-			JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 AND cm.removed_at IS NULL
+			JOIN visible_conversations vc ON vc.id = m.conversation_id
 			LEFT JOIN users u ON u.id = m.author_id
-			WHERE m.id = $2 AND m.deleted_at IS NULL
-		`, actorID, srcID).Scan(&plainText, &contentJSON, &origAuthor)
-		if err != nil {
+			WHERE m.id = $3 AND `+visibleMessageSourceSQL+`
+			FOR SHARE OF m
+		`, actorID, r.spaceID, srcID).Scan(&plainText, &contentJSON, &origAuthor)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
-		newID := randomID("msg")
+		if err != nil {
+			return nil, err
+		}
+		newID := created[i]
 		metaJSON, _ := json.Marshal(map[string]any{"sourceMessageId": srcID, "authorName": origAuthor})
 		_, err = tx.Exec(ctx, `
 			INSERT INTO messages (id, space_id, conversation_id, author_id, author_kind, kind, content_format, content_json, plain_text, forwarded_from_json, created_at)
@@ -1719,10 +1226,15 @@ func (r *PGRepository) ForwardMessages(ctx context.Context, actorID, targetConve
 		`, newID, srcID); err != nil {
 			return nil, err
 		}
+	}
+	retained, err := r.retainMessageWrites(ctx, tx, targetConversationID, created, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, newID := range retained {
 		if err := emitMessageCreatedEvent(ctx, tx, r.spaceID, actorID, targetConversationID, newID, now); err != nil {
 			return nil, err
 		}
-		created = append(created, newID)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -2613,7 +2125,7 @@ func (r *PGRepository) MarkConversationRead(ctx context.Context, actorID, conver
 	if err != nil {
 		return ConversationReadResult{}, err
 	}
-	allowed, err := workspaceConversations.PassesBotConversationPolicy(ctx, tx, r.spaceID, actorID, conversationID, conversationType)
+	allowed, err := botaccess.PassesConversationPolicy(ctx, tx, r.spaceID, actorID, conversationID, conversationType)
 	if err != nil {
 		return ConversationReadResult{}, err
 	}
@@ -2708,21 +2220,16 @@ func (r *PGRepository) SendConversationTyping(ctx context.Context, actorID, conv
 }
 
 func (r *PGRepository) ListConversationThreads(ctx context.Context, actorID, conversationID string) ([]ConversationThreadItem, error) {
-	var isMember bool
-	if err := r.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM conversation_members cm
-			JOIN conversations c ON c.id = cm.conversation_id AND c.space_id = $1
-			WHERE cm.conversation_id = $2 AND cm.user_id = $3 AND cm.removed_at IS NULL
-		)
-	`, r.spaceID, conversationID, actorID).Scan(&isMember); err != nil {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
 		return nil, err
 	}
-	if !isMember {
-		return nil, ErrForbidden
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, conversationID); err != nil {
+		return nil, err
 	}
 
-	rows, err := r.pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		WITH thread_agg AS (
 			SELECT
 				r.thread_root_id,
@@ -2733,8 +2240,13 @@ func (r *PGRepository) ListConversationThreads(ctx context.Context, actorID, con
 			WHERE r.space_id = $1
 				AND r.conversation_id = $2
 				AND r.thread_root_id IS NOT NULL
+				AND r.topic_id IS NULL
 				AND r.deleted_at IS NULL
 				AND r.recalled_at IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM message_hidden_states h
+					WHERE h.user_id = $3 AND h.message_id IN (r.id, r.thread_root_id)
+				)
 			GROUP BY r.thread_root_id
 		)
 		SELECT
@@ -2749,7 +2261,7 @@ func (r *PGRepository) ListConversationThreads(ctx context.Context, actorID, con
 				NULLIF(u_root.display_name, ''),
 				CASE WHEN root.author_kind = 'bot' THEN 'Bot' ELSE '成员' END
 			) AS root_author_name,
-			CASE WHEN root.recalled_at IS NOT NULL THEN '消息已撤回' ELSE coalesce(root.plain_text, '') END AS root_plain_text,
+			coalesce(root.plain_text, '') AS root_plain_text,
 			root.created_at,
 			agg.reply_count,
 			agg.last_replied_at,
@@ -2762,7 +2274,9 @@ func (r *PGRepository) ListConversationThreads(ctx context.Context, actorID, con
 			) AS last_author_name,
 			coalesce(last_msg.plain_text, '') AS last_plain_text
 		FROM thread_agg agg
-		JOIN messages root ON root.id = agg.thread_root_id AND root.space_id = $1 AND root.deleted_at IS NULL
+		JOIN messages root ON root.id = agg.thread_root_id AND root.space_id = $1 AND root.conversation_id = $2
+			AND root.deleted_at IS NULL AND root.recalled_at IS NULL AND root.topic_id IS NULL
+			AND (root.thread_root_id IS NULL OR root.also_send_to_channel)
 		LEFT JOIN users u_root ON u_root.id = root.author_id
 		LEFT JOIN user_remarks ur_root ON ur_root.owner_user_id = $3 AND ur_root.target_user_id = u_root.id
 		JOIN messages last_msg ON last_msg.id = agg.latest_reply_id
@@ -2802,19 +2316,47 @@ func (r *PGRepository) ListConversationThreads(ctx context.Context, actorID, con
 	return items, rows.Err()
 }
 
-func (r *PGRepository) GetThread(ctx context.Context, actorID, rootMessageID string) (ThreadView, error) {
+func (r *PGRepository) threadRootForActor(ctx context.Context, tx pgx.Tx, actorID, rootMessageID string, forReply bool) (string, string, error) {
 	var convID, threadTitle string
-	err := r.pool.QueryRow(ctx, `
+	query := `
 		SELECT m.conversation_id, coalesce(m.thread_title, '')
 		FROM messages m
 		JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 AND cm.removed_at IS NULL
-		WHERE m.id = $2 AND m.deleted_at IS NULL
-	`, actorID, rootMessageID).Scan(&convID, &threadTitle)
-	if err != nil {
-		return ThreadView{}, ErrNotFound
+		WHERE m.id = $2 AND m.space_id = $3 AND m.topic_id IS NULL
+		  AND (m.thread_root_id IS NULL OR m.also_send_to_channel)
+		  AND m.deleted_at IS NULL AND m.recalled_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden_states h WHERE h.user_id = $1 AND h.message_id = m.id)
+	`
+	if forReply {
+		query += " FOR UPDATE OF m FOR SHARE OF cm"
 	}
+	err := tx.QueryRow(ctx, query, actorID, rootMessageID, r.spaceID).Scan(&convID, &threadTitle)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, convID); err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return "", "", ErrNotFound
+		}
+		return "", "", err
+	}
+	return convID, threadTitle, nil
+}
 
-	rows, err := r.pool.Query(ctx, `
+func (r *PGRepository) GetThread(ctx context.Context, actorID, rootMessageID string) (ThreadView, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return ThreadView{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	convID, threadTitle, err := r.threadRootForActor(ctx, tx, actorID, rootMessageID, false)
+	if err != nil {
+		return ThreadView{}, err
+	}
+	rows, err := tx.Query(ctx, `
 		SELECT
 			m.id,
 			m.conversation_id,
@@ -2835,9 +2377,11 @@ func (r *PGRepository) GetThread(ctx context.Context, actorID, rootMessageID str
 		FROM messages m
 		LEFT JOIN users u ON u.id = m.author_id
 		LEFT JOIN user_remarks ur ON ur.owner_user_id = $2 AND ur.target_user_id = u.id
-		WHERE m.thread_root_id = $1 AND m.deleted_at IS NULL AND m.recalled_at IS NULL
+		WHERE m.thread_root_id = $1 AND m.space_id = $3 AND m.conversation_id = $4
+		  AND m.topic_id IS NULL AND m.deleted_at IS NULL AND m.recalled_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden_states h WHERE h.user_id = $2 AND h.message_id = m.id)
 		ORDER BY m.created_at ASC, m.id ASC
-	`, rootMessageID, actorID)
+	`, rootMessageID, actorID, r.spaceID, convID)
 	if err != nil {
 		return ThreadView{}, err
 	}
@@ -2872,23 +2416,34 @@ func (r *PGRepository) ReplyThread(ctx context.Context, actorID, rootMessageID, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var convID, authorName, authorAvatar string
-	err = tx.QueryRow(ctx, `
-		SELECT
-			m.conversation_id,
-			coalesce(NULLIF(u.nickname, ''), NULLIF(u.display_name, ''), '成员'),
-			coalesce(u.avatar_url, '')
-		FROM messages m
-		JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 AND cm.removed_at IS NULL
-		LEFT JOIN users u ON u.id = $1
-		WHERE m.id = $2 AND m.deleted_at IS NULL
-	`, actorID, rootMessageID).Scan(&convID, &authorName, &authorAvatar)
+	convID, _, err := r.threadRootForActor(ctx, tx, actorID, rootMessageID, false)
 	if err != nil {
+		return ThreadReply{}, err
+	}
+	if err := r.lockMessageWrites(ctx, tx, actorID, convID, nil); err != nil {
+		return ThreadReply{}, err
+	}
+	// A concurrent send may have expired the root while the lock was pending.
+	lockedID, _, err := r.threadRootForActor(ctx, tx, actorID, rootMessageID, true)
+	if err != nil {
+		return ThreadReply{}, err
+	}
+	if lockedID != convID {
 		return ThreadReply{}, ErrNotFound
+	}
+	var authorName, authorAvatar string
+	err = tx.QueryRow(ctx, `
+		SELECT coalesce(NULLIF(nickname, ''), NULLIF(display_name, ''), '成员'), coalesce(avatar_url, '')
+		FROM users WHERE id = $1
+	`, actorID).Scan(&authorName, &authorAvatar)
+	if err != nil {
+		return ThreadReply{}, err
 	}
 
 	if threadTitle != "" {
-		_, _ = tx.Exec(ctx, `UPDATE messages SET thread_title = $1 WHERE id = $2 AND (thread_title IS NULL OR thread_title = '')`, threadTitle, rootMessageID)
+		if _, err := tx.Exec(ctx, `UPDATE messages SET thread_title = $1 WHERE id = $2 AND (thread_title IS NULL OR thread_title = '')`, threadTitle, rootMessageID); err != nil {
+			return ThreadReply{}, err
+		}
 	}
 
 	msgID := randomID("msg")
@@ -2909,16 +2464,26 @@ func (r *PGRepository) ReplyThread(ctx context.Context, actorID, rootMessageID, 
 		return ThreadReply{}, err
 	}
 
-	// Broadcast updated root message (carrying refreshed threadReplyCount & threadPreviewReplies) to all connected clients
-	if err := emitWorkspaceEventTx(ctx, tx, r.spaceID, actorID, convID, "message.edited", "message", rootMessageID, map[string]any{
-		"conversationId": convID,
-		"messageId":      rootMessageID,
-	}, now.UTC()); err != nil {
+	retained, err := r.retainMessageWrites(ctx, tx, convID, []string{rootMessageID, msgID}, now)
+	if err != nil {
 		return ThreadReply{}, err
 	}
-
-	// If user checked "also send to channel", broadcast message.created so main timeline shows it immediately
-	if alsoSendToChannel {
+	replyRetained := slices.Contains(retained, msgID)
+	rootRetained := slices.Contains(retained, rootMessageID)
+	// A thread-only reply has no other entry point. Roll back the reply and
+	// retention changes together if either end would immediately disappear.
+	if !alsoSendToChannel && (!rootRetained || !replyRetained) {
+		return ThreadReply{}, ErrThreadRetention
+	}
+	if replyRetained && rootRetained {
+		if err := emitWorkspaceEventTx(ctx, tx, r.spaceID, actorID, convID, "message.edited", "message", rootMessageID, map[string]any{
+			"conversationId": convID,
+			"messageId":      rootMessageID,
+		}, now.UTC()); err != nil {
+			return ThreadReply{}, err
+		}
+	}
+	if replyRetained && alsoSendToChannel {
 		if err := emitMessageCreatedEvent(ctx, tx, r.spaceID, actorID, convID, msgID, now.UTC()); err != nil {
 			return ThreadReply{}, err
 		}
@@ -2941,6 +2506,23 @@ func (r *PGRepository) ReplyThread(ctx context.Context, actorID, rootMessageID, 
 	}, nil
 }
 
+func (r *PGRepository) checkPinnableMessageTx(ctx context.Context, tx pgx.Tx, actorID, conversationID, messageID string) error {
+	if err := r.checkConversationAccessibleTx(ctx, tx, actorID, conversationID); err != nil {
+		return err
+	}
+	var id string
+	err := tx.QueryRow(ctx, `
+		SELECT m.id FROM messages m
+		WHERE m.conversation_id = $3 AND m.id = $4 AND `+visibleMessageSourceSQL+`
+		  AND (m.thread_root_id IS NULL OR m.also_send_to_channel)
+		FOR SHARE OF m
+	`, actorID, r.spaceID, conversationID, messageID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 func (r *PGRepository) PinMessage(ctx context.Context, actorID, conversationID, messageID string, now time.Time) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -2948,38 +2530,9 @@ func (r *PGRepository) PinMessage(ctx context.Context, actorID, conversationID, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var isMember bool
-	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 AND removed_at IS NULL
-		)
-	`, conversationID, actorID).Scan(&isMember)
-	if err != nil || !isMember {
-		return ErrForbidden
-	}
-
-	var msgExists bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM messages
-			WHERE id = $1
-			  AND conversation_id = $2
-			  AND space_id = $3
-			  AND deleted_at IS NULL
-			  AND recalled_at IS NULL
-			  AND topic_id IS NULL
-			  AND NOT EXISTS (
-				SELECT 1 FROM message_hidden_states h
-				WHERE h.message_id = messages.id AND h.user_id = $4
-			  )
-		)
-	`, messageID, conversationID, r.spaceID, actorID).Scan(&msgExists); err != nil {
+	if err := r.checkPinnableMessageTx(ctx, tx, actorID, conversationID, messageID); err != nil {
 		return err
 	}
-	if !msgExists {
-		return ErrNotFound
-	}
-
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO conversation_pinned_messages (conversation_id, message_id, pinned_by_user_id, created_at)
 		VALUES ($1, $2, $3, $4)
@@ -3007,14 +2560,8 @@ func (r *PGRepository) UnpinMessage(ctx context.Context, actorID, conversationID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var isMember bool
-	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 AND removed_at IS NULL
-		)
-	`, conversationID, actorID).Scan(&isMember)
-	if err != nil || !isMember {
-		return ErrForbidden
+	if err := r.checkPinnableMessageTx(ctx, tx, actorID, conversationID, messageID); err != nil {
+		return err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM conversation_pinned_messages WHERE conversation_id = $1 AND message_id = $2`, conversationID, messageID)
 	if err != nil {
@@ -4623,12 +4170,14 @@ func (r *PGRepository) BindAccountEmail(ctx context.Context, actorID, normalized
 		return err
 	}
 
+	// Serialize different first bindings even before a preferences row exists.
 	var githubLogin string
 	err = tx.QueryRow(ctx, `
 		SELECT coalesce(u.github_login, '')
 		FROM space_members sm
 		JOIN users u ON u.id = sm.user_id
 		WHERE sm.space_id = $1 AND sm.user_id = $2 AND sm.removed_at IS NULL AND u.kind = 'human'
+		FOR UPDATE OF sm
 	`, r.spaceID, actorID).Scan(&githubLogin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrForbidden
@@ -4664,8 +4213,15 @@ func (r *PGRepository) BindAccountEmail(ctx context.Context, actorID, normalized
 	}
 	prefs := map[string]any{}
 	if existingRaw != "" {
-		_ = json.Unmarshal([]byte(existingRaw), &prefs)
+		if err := json.Unmarshal([]byte(existingRaw), &prefs); err != nil {
+			return err
+		}
+		if prefs == nil {
+			return errors.New("invalid account preferences")
+		}
 	}
+	previous, _ := prefs["boundEmail"].(string)
+	previous = strings.ToLower(strings.TrimSpace(previous))
 	prefs["boundEmail"] = normalized
 	prefs["boundEmailAt"] = nowUTC.Format(time.RFC3339)
 	encoded, err := json.Marshal(prefs)
@@ -4680,18 +4236,27 @@ func (r *PGRepository) BindAccountEmail(ctx context.Context, actorID, normalized
 		return err
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO user_notification_preferences (
-			user_id, email, email_source, email_verified_at, enabled, immediate_enabled, digest_enabled, updated_at
-		)
-		VALUES ($1, $2, 'custom', $3, 1, 0, 1, $3)
-		ON CONFLICT (user_id) DO UPDATE
-		SET email = EXCLUDED.email,
-		    email_source = 'custom',
-		    email_verified_at = EXCLUDED.email_verified_at,
-		    updated_at = EXCLUDED.updated_at
-	`, actorID, normalized, nowUTC); err != nil {
-		return err
+	switch {
+	case previous == "":
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO user_notification_preferences (
+				user_id, email, email_source, email_verified_at, enabled, immediate_enabled, digest_enabled, updated_at
+			)
+			VALUES ($1, $2, 'custom', $3, 1, 0, 1, $3)
+			ON CONFLICT (user_id) DO UPDATE
+			SET email = EXCLUDED.email,
+			    email_source = 'custom',
+			    email_verified_at = EXCLUDED.email_verified_at,
+			    updated_at = EXCLUDED.updated_at
+			WHERE user_notification_preferences.email_source <> 'custom'
+			   OR user_notification_preferences.email IS NULL
+		`, actorID, normalized, nowUTC); err != nil {
+			return err
+		}
+	case previous != normalized:
+		if err := workspaceEmail.DetachBoundAddress(ctx, tx, actorID, previous, nowUTC); err != nil {
+			return err
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -4733,7 +4298,13 @@ func (r *PGRepository) UnbindAccountEmail(ctx context.Context, actorID string, n
 	}
 	if existingRaw != "" {
 		prefs := map[string]any{}
-		_ = json.Unmarshal([]byte(existingRaw), &prefs)
+		if err := json.Unmarshal([]byte(existingRaw), &prefs); err != nil {
+			return err
+		}
+		previous, _ := prefs["boundEmail"].(string)
+		if err := workspaceEmail.DetachBoundAddress(ctx, tx, actorID, previous, nowUTC); err != nil {
+			return err
+		}
 		delete(prefs, "boundEmail")
 		delete(prefs, "boundEmailAt")
 		encoded, err := json.Marshal(prefs)

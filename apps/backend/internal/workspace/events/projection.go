@@ -15,16 +15,48 @@ import (
 	workspaceMessages "github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 )
 
+type conversationProjectionKey struct {
+	spaceID, actorID, conversationID string
+}
+
+type replayProjector struct {
+	*PGRepository
+	conversations map[conversationProjectionKey]map[string]any
+}
+
+func (r *PGRepository) newReplayProjector() PayloadProjector {
+	return &replayProjector{PGRepository: r, conversations: make(map[conversationProjectionKey]map[string]any)}
+}
+
+func (p *replayProjector) conversation(ctx context.Context, spaceID string, actor *auth.Actor, conversationID string) (map[string]any, error) {
+	key := conversationProjectionKey{spaceID, actorID(actor), conversationID}
+	if cached, ok := p.conversations[key]; ok {
+		return cached, nil
+	}
+	value, err := p.publicConversationPayload(ctx, spaceID, actor, conversationID)
+	if err == nil && value != nil && p.conversations != nil {
+		p.conversations[key] = value
+	}
+	return value, err
+}
+
 // ProjectEventPayload refreshes references whose public shape depends on
 // current state. The returned map is still passed through service.go's
 // allowlist, so database rows never become transport JSON directly.
 func (r *PGRepository) ProjectEventPayload(ctx context.Context, actor *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error) {
-	if r == nil || r.pool == nil {
+	return (&replayProjector{PGRepository: r}).ProjectEventPayload(ctx, actor, event, payload)
+}
+
+func (r *replayProjector) ProjectEventPayload(ctx context.Context, actor *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error) {
+	if r.PGRepository == nil || r.pool == nil {
 		return nil, internalError("project workspace event", errors.New("workspace postgres pool is required"))
 	}
 	projected := clonePayload(payload)
+	// Persisted snapshots predate the viewer's current permissions and may
+	// outlive the referenced rows. Only use freshly projected objects.
 	switch event.Type {
 	case "workspace.member_joined", "workspace.member_updated", "conversation.member_added":
+		delete(projected, "member")
 		userID := stringField(projected, "userId")
 		if userID == "" {
 			userID = pointerString(event.TargetID)
@@ -45,7 +77,7 @@ func (r *PGRepository) ProjectEventPayload(ctx context.Context, actor *auth.Acto
 			conversationID = pointerString(event.ConversationID)
 		}
 		if conversationID != "" {
-			conversation, err := r.publicConversationPayload(ctx, event.SpaceID, actor, conversationID)
+			conversation, err := r.conversation(ctx, event.SpaceID, actor, conversationID)
 			if err != nil {
 				return nil, err
 			}
@@ -85,21 +117,31 @@ func (r *PGRepository) ProjectEventPayload(ctx context.Context, actor *auth.Acto
 		// names and selected state, just as the Node replay projector does.
 		projected["reactions"] = []any{}
 		messageID := stringField(projected, "messageId")
-		if messageID != "" && actor != nil {
-			reactions, err := r.publicMessageReactions(ctx, event.SpaceID, actor, messageID)
+		conversationID := pointerString(event.ConversationID)
+		if conversationID == "" {
+			conversationID = stringField(projected, "conversationId")
+		}
+		if messageID != "" && conversationID != "" && actor != nil {
+			reactions, err := r.publicMessageReactions(ctx, event.SpaceID, actor, conversationID, messageID)
 			if err != nil {
 				return nil, err
 			}
 			projected["reactions"] = reactions
 		}
 	case "message.created", "message.recalled", "message.edited":
+		delete(projected, "message")
 		delete(projected, "conversation")
-		messageID := stringField(projected, "messageId")
-		if messageID == "" {
-			messageID = pointerString(event.TargetID)
+		conversationID := pointerString(event.ConversationID)
+		if conversationID == "" {
+			conversationID = stringField(projected, "conversationId")
 		}
-		if messageID != "" {
-			message, err := r.publicMessagePayload(ctx, event.SpaceID, actor, messageID)
+		messageID := stringField(projected, "messageId")
+		if pointerString(event.TargetType) == "message" && pointerString(event.TargetID) != "" {
+			messageID = pointerString(event.TargetID)
+			projected["messageId"] = messageID
+		}
+		if messageID != "" && conversationID != "" {
+			message, err := r.publicMessagePayload(ctx, event.SpaceID, actor, conversationID, messageID)
 			if err != nil {
 				return nil, err
 			}
@@ -110,14 +152,8 @@ func (r *PGRepository) ProjectEventPayload(ctx context.Context, actor *auth.Acto
 				projected["message"] = message
 			}
 		}
-		conversationID := stringField(projected, "conversationId")
-		if conversationID == "" {
-			if message, ok := projected["message"].(map[string]any); ok {
-				conversationID = stringField(message, "conversationId")
-			}
-		}
 		if conversationID != "" {
-			conversation, err := r.publicConversationPayload(ctx, event.SpaceID, actor, conversationID)
+			conversation, err := r.conversation(ctx, event.SpaceID, actor, conversationID)
 			if err != nil {
 				return nil, err
 			}
@@ -126,11 +162,10 @@ func (r *PGRepository) ProjectEventPayload(ctx context.Context, actor *auth.Acto
 			}
 		}
 	case "attachment.created", "attachment.available", "attachment.failed", "attachment.removed":
-		attachmentID := stringField(projected, "attachmentId")
-		if attachmentID == "" && event.TargetID != nil {
-			attachmentID = *event.TargetID
-		}
+		delete(projected, "attachment")
+		attachmentID := pointerString(event.TargetID)
 		if attachmentID != "" {
+			projected["attachmentId"] = attachmentID
 			attachment, err := r.publicAttachmentPayload(ctx, event.SpaceID, actor, attachmentID)
 			if err != nil {
 				return nil, err
@@ -274,6 +309,7 @@ func (r *PGRepository) publicConversationPayload(ctx context.Context, spaceID st
 		"messageCount":         messageCount,
 		"memberCount":          memberCount,
 		"unreadCount":          record.UnreadCount,
+		"mentionCount":         record.MentionCount,
 		"firstUnreadMessageId": nil,
 		"lastReadMessageId":    nil,
 		"lastReadAt":           nil,
@@ -392,13 +428,14 @@ func (r *PGRepository) publicConversationLatestMessages(ctx context.Context, spa
 	return latestMessages, nil
 }
 
-func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string, actor *auth.Actor, messageID string) (map[string]any, error) {
+func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string, actor *auth.Actor, eventConversationID, messageID string) (map[string]any, error) {
 	if actor == nil {
 		return nil, nil
 	}
 	var id, conversationID, displayName, authorKind, kind, plainText string
 	var authorID, clientMessageID, replyToMessageID *string
 	var authorNickname, authorGithubLogin, authorAvatarURL, authorRemark *string
+	var forwarded bool
 	var contentJSON, threadRootID, threadTitle string
 	var createdAt time.Time
 	var editedAt, deletedAt, recalledAt *time.Time
@@ -408,17 +445,17 @@ func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string,
 			COALESCE(ur.remark, u.nickname, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE NULLIF(u.github_login, '') END, u.display_name, ''),
 			u.nickname, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE u.github_login END, u.avatar_url, ur.remark,
 			m.author_kind, m.kind, m.client_message_id, m.content_json,
-			m.plain_text, m.reply_to_message_id, m.created_at, m.edited_at,
+			m.plain_text, m.forwarded_from_json IS NOT NULL, m.reply_to_message_id, m.created_at, m.edited_at,
 			m.deleted_at, m.recalled_at, m.recall_reason,
 			COALESCE(m.thread_root_id, ''), COALESCE(m.thread_title, '')
 		FROM messages m
 		LEFT JOIN users u ON u.id = m.author_id
 		LEFT JOIN user_remarks ur ON ur.owner_user_id = $3 AND ur.target_user_id = u.id
-	WHERE m.id = $1 AND m.space_id = $2 AND m.topic_id IS NULL AND m.deleted_at IS NULL
-		AND (m.thread_root_id IS NULL OR m.also_send_to_channel = TRUE)
-	`, messageID, spaceID, actor.ID).Scan(&id, &conversationID, &authorID, &displayName,
+		WHERE m.id = $1 AND m.space_id = $2 AND m.conversation_id = $4 AND m.topic_id IS NULL AND m.deleted_at IS NULL
+			AND (m.thread_root_id IS NULL OR m.also_send_to_channel = TRUE)
+	`, messageID, spaceID, actor.ID, eventConversationID).Scan(&id, &conversationID, &authorID, &displayName,
 		&authorNickname, &authorGithubLogin, &authorAvatarURL, &authorRemark, &authorKind, &kind,
-		&clientMessageID, &contentJSON, &plainText, &replyToMessageID, &createdAt, &editedAt,
+		&clientMessageID, &contentJSON, &plainText, &forwarded, &replyToMessageID, &createdAt, &editedAt,
 		&deletedAt, &recalledAt, &recallReason, &threadRootID, &threadTitle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -466,7 +503,7 @@ func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string,
 		"plainText":           plainText,
 		"replyToMessageId":    replyToMessageID,
 		"createdAt":           formatTimestamp(createdAt),
-		"editedAt":            formatTimePointer(editedAt),
+		"editedAt":            workspaceMessages.FormatEditedAt(editedAt),
 		"deletedAt":           formatTimePointer(deletedAt),
 		"recalledAt":          formatTimePointer(recalledAt),
 		"recallReason":        recallReason,
@@ -491,12 +528,15 @@ func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string,
 		return result, nil
 	}
 
+	if forwarded {
+		result["forwarded"] = true
+	}
 	attachments, err := r.publicMessageAttachments(ctx, spaceID, actor, id)
 	if err != nil {
 		return nil, err
 	}
 	result["attachments"] = attachments
-	reactions, err := r.publicMessageReactions(ctx, spaceID, actor, id)
+	reactions, err := r.publicMessageReactions(ctx, spaceID, actor, conversationID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -559,35 +599,14 @@ func (r *PGRepository) publicMessagePayload(ctx context.Context, spaceID string,
 }
 
 func (r *PGRepository) publicMessageAttachments(ctx context.Context, spaceID string, actor *auth.Actor, messageID string) ([]any, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT a.id
-		FROM message_attachments ma
-		INNER JOIN attachments a ON a.id = ma.attachment_id AND a.space_id = $1
-		WHERE ma.message_id = $2
-		ORDER BY a.created_at ASC, a.id ASC
-	`, spaceID, messageID)
+	reader := workspaceMessages.NewPGRepository(r.pool)
+	links, err := reader.ListAttachments(ctx, spaceID, actor.ID, []string{messageID})
 	if err != nil {
 		return nil, internalError("project workspace message attachments", err)
 	}
-	defer rows.Close()
-	attachmentIDs := make([]string, 0)
-	for rows.Next() {
-		var attachmentID string
-		if err := rows.Scan(&attachmentID); err != nil {
-			return nil, internalError("project workspace message attachments", err)
-		}
-		attachmentIDs = append(attachmentIDs, attachmentID)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, internalError("project workspace message attachments", err)
-	}
-	// The attachment payload is a separate query. Release the rows connection
-	// before performing it so concurrent event projections cannot deadlock a
-	// small Workspace pool.
-	items := make([]any, 0, len(attachmentIDs))
-	for _, attachmentID := range attachmentIDs {
-		attachment, err := r.publicAttachmentPayload(ctx, spaceID, actor, attachmentID)
+	items := make([]any, 0, len(links[messageID]))
+	for _, link := range links[messageID] {
+		attachment, err := r.publicAttachmentPayload(ctx, spaceID, actor, link.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -598,7 +617,7 @@ func (r *PGRepository) publicMessageAttachments(ctx context.Context, spaceID str
 	return items, nil
 }
 
-func (r *PGRepository) publicMessageReactions(ctx context.Context, spaceID string, actor *auth.Actor, messageID string) ([]any, error) {
+func (r *PGRepository) publicMessageReactions(ctx context.Context, spaceID string, actor *auth.Actor, conversationID, messageID string) ([]any, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT mr.emote_key, mr.created_at, u.id,
 			COALESCE(ur.remark, u.nickname, CASE WHEN u.kind = 'bot' OR u.github_login LIKE '__duallane_%' THEN NULL ELSE NULLIF(u.github_login, '') END, u.display_name, ''),
@@ -607,9 +626,10 @@ func (r *PGRepository) publicMessageReactions(ctx context.Context, spaceID strin
 		INNER JOIN messages m ON m.id = mr.message_id AND m.space_id = $1
 		INNER JOIN users u ON u.id = mr.user_id
 		LEFT JOIN user_remarks ur ON ur.owner_user_id = $2 AND ur.target_user_id = u.id
-		WHERE mr.message_id = $3
+		WHERE mr.message_id = $3 AND m.conversation_id = $4 AND m.topic_id IS NULL
+			AND m.deleted_at IS NULL AND m.recalled_at IS NULL
 		ORDER BY mr.created_at ASC, u.display_name ASC, u.id ASC
-	`, spaceID, actor.ID, messageID)
+	`, spaceID, actor.ID, messageID, conversationID)
 	if err != nil {
 		return nil, internalError("project workspace message reactions", err)
 	}

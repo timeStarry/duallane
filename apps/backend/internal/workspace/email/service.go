@@ -1068,7 +1068,7 @@ func (s *Service) eligibleUnreadMessages(ctx context.Context, userID string, sta
 		if !isUnread(row.EventSeq, row.LastReadSeq, row.CreatedAt, row.LastReadAt) || row.NotificationLevel == "muted" {
 			continue
 		}
-		if row.NotificationLevel == "mentions" && !messageMentions(row.ContentJSON, userID) {
+		if row.NotificationLevel == "mentions" && (row.Forwarded || !messageMentions(row.ContentJSON, userID)) {
 			continue
 		}
 		result = append(result, row)

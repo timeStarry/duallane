@@ -17,6 +17,8 @@ import (
 var (
 	ErrForbidden         = errors.New("v1.forbidden")
 	ErrNotFound          = errors.New("v1.not_found")
+	ErrMessageChanged    = errors.New("v1.message_changed")
+	ErrThreadRetention   = errors.New("v1.thread_retention")
 	ErrInvalidInput      = errors.New("v1.invalid_input")
 	ErrRateLimited       = errors.New("v1.rate_limited")
 	ErrProactiveDeny     = errors.New("v1.proactive_disabled")
@@ -79,6 +81,7 @@ type V1BootstrapConversation struct {
 	NotificationLevel     string                      `json:"notificationLevel,omitempty"`
 	PinnedMessageIDs      []string                    `json:"pinnedMessageIds"`
 	MemberIDs             []string                    `json:"memberIds"`
+	LastMessageID         string                      `json:"lastMessageId,omitempty"`
 	LastMessagePlainText  string                      `json:"lastMessagePlainText,omitempty"`
 	LastMessageSenderID   string                      `json:"lastMessageSenderId,omitempty"`
 	LastMessageSenderName string                      `json:"lastMessageSenderName,omitempty"`
@@ -238,6 +241,7 @@ type SearchFileHit struct {
 	ByteSize        int64  `json:"byteSize"`
 	ConversationID  string `json:"conversationId,omitempty"`
 	SourceMessageID string `json:"sourceMessageId,omitempty"`
+	ThreadRootID    string `json:"threadRootId,omitempty"`
 	Width           *int   `json:"width,omitempty"`
 	Height          *int   `json:"height,omitempty"`
 	ThumbHash       string `json:"thumbHash,omitempty"`

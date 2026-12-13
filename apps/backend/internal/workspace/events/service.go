@@ -148,6 +148,10 @@ func (s *Service) Replay(ctx context.Context, input ReplayInput) (ReplayResult, 
 		batchSize = DefaultBatchSize
 	}
 
+	projector, _ := s.repo.(PayloadProjector)
+	if factory, ok := s.repo.(replayProjectorFactory); ok {
+		projector = factory.newReplayProjector()
+	}
 	cursor := lastSeq
 	for {
 		rows, err := s.repo.ListEventsAfter(ctx, s.space(), cursor, batchSize)
@@ -173,13 +177,13 @@ func (s *Service) Replay(ctx context.Context, input ReplayInput) (ReplayResult, 
 			if !visible {
 				continue
 			}
-			payload, err = s.projectPayload(ctx, actor, row, payload)
-			if err != nil {
-				return ReplayResult{}, normalizeError(err)
-			}
 			if len(result.Events) >= limit {
 				result.HasMore = true
 				break
+			}
+			payload, err = hydratePayload(ctx, projector, actor, row, payload)
+			if err != nil {
+				return ReplayResult{}, normalizeError(err)
 			}
 			result.Events = append(result.Events, projectEvent(row, payload, actor))
 		}
@@ -246,7 +250,8 @@ func (s *Service) GetForActor(ctx context.Context, actorID, eventID string) (*Ev
 	if !visible {
 		return nil, nil
 	}
-	payload, err = s.projectPayload(ctx, actor, *record, payload)
+	projector, _ := s.repo.(PayloadProjector)
+	payload, err = hydratePayload(ctx, projector, actor, *record, payload)
 	if err != nil {
 		return nil, normalizeError(err)
 	}
@@ -258,9 +263,8 @@ func (s *Service) GetEventForActor(ctx context.Context, actorID, eventID string)
 	return s.GetForActor(ctx, actorID, eventID)
 }
 
-func (s *Service) projectPayload(ctx context.Context, actor *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error) {
-	projector, ok := s.repo.(PayloadProjector)
-	if !ok {
+func hydratePayload(ctx context.Context, projector PayloadProjector, actor *auth.Actor, event EventRecord, payload map[string]any) (map[string]any, error) {
+	if projector == nil {
 		return payload, nil
 	}
 	projected, err := projector.ProjectEventPayload(ctx, actor, event, payload)
@@ -382,7 +386,7 @@ func projectPayload(eventType string, payload map[string]any, actor *auth.Actor)
 			for _, key := range []string{"lastReadMessageId", "firstUnreadMessageId"} {
 				copyNullableStringField(result, payload, key)
 			}
-			for _, key := range []string{"lastReadSeq", "unreadCount"} {
+			for _, key := range []string{"lastReadSeq", "unreadCount", "mentionCount"} {
 				if number, ok := safeIntField(payload[key]); ok {
 					result[key] = number
 				}
@@ -588,7 +592,7 @@ func safeConversation(value any, viewerID string) (map[string]any, bool) {
 	for _, key := range []string{"avatarEmoji", "lastMessageAt", "firstUnreadMessageId", "lastReadMessageId", "lastReadAt"} {
 		copyNullableStringField(result, conversation, key)
 	}
-	for _, key := range []string{"retentionCount", "messageCount", "memberCount", "unreadCount", "lastReadSeq"} {
+	for _, key := range []string{"retentionCount", "messageCount", "memberCount", "unreadCount", "mentionCount", "lastReadSeq"} {
 		value, exists := conversation[key]
 		if !exists {
 			continue
@@ -636,6 +640,9 @@ func safeMessage(value any, viewerID string) (map[string]any, bool) {
 		return nil, false
 	}
 	result := stringFields(message, "id", "conversationId", "authorName", "authorNickname", "authorRemark", "authorGithubLogin", "authorAvatarUrl", "authorKind", "kind", "createdAt")
+	if forwarded, ok := message["forwarded"].(bool); ok && forwarded {
+		result["forwarded"] = true
+	}
 	result["plainText"] = publicString(message["plainText"])
 	for _, key := range []string{"authorId", "clientMessageId", "replyToMessageId", "editedAt", "deletedAt", "recalledAt", "recallReason"} {
 		copyNullableStringField(result, message, key)

@@ -4,11 +4,13 @@ package events
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,7 +118,8 @@ func TestPGConversationProjectionCarriesViewerReadState(t *testing.T) {
 		}
 		readProjection := projectEvent(readEvent, payload, viewer).Payload
 		if viewer.ID == actor.ID {
-			if readProjection["unreadCount"] != int64(1) || readProjection["firstUnreadMessageId"] != "msg-event-owner" || readProjection["lastReadMessageId"] != "msg-event-system" {
+			if readProjection["unreadCount"] != int64(1) || readProjection["mentionCount"] != int64(1) ||
+				readProjection["firstUnreadMessageId"] != "msg-event-owner" || readProjection["lastReadMessageId"] != "msg-event-system" {
 				t.Fatalf("actor read receipt missing its anchors: %#v", readProjection)
 			}
 		} else if _, exists := readProjection["unreadCount"]; exists || len(readProjection) != 3 {
@@ -149,6 +152,45 @@ func TestPGConversationProjectionCarriesViewerReadState(t *testing.T) {
 	if durableID != "msg-event-owner" || durableSeq != 8 {
 		t.Fatalf("durable marker = (%q, %d), want owner message and seq 8", durableID, durableSeq)
 	}
+
+	t.Run("public message and latest window use only the stored forward flag", func(t *testing.T) {
+		mustExecEventPG(t, ctx, conn, `UPDATE workspace_events SET payload_json =
+			'{"conversationId":"conv-events-unread","messageId":"msg-event-owner","message":{"forwarded":true}}'
+			WHERE id='evt-unread-owner'`)
+		for _, forwarded := range []bool{false, true} {
+			if forwarded {
+				mustExecEventPG(t, ctx, conn, `UPDATE messages SET forwarded_from_json =
+					'{"sourceMessageId":"private-source","authorName":"private-author"}' WHERE id='msg-event-owner'`)
+			}
+			result, err := service.Replay(ctx, ReplayInput{ActorID: actor.ID, LastSeq: 7, Limit: 1})
+			if err != nil || len(result.Events) != 1 || result.Events[0].Type != "message.created" {
+				t.Fatalf("replay events=%d err=%v", len(result.Events), err)
+			}
+			payload := result.Events[0].Payload
+			raw, err := json.Marshal(payload)
+			if err != nil || strings.Contains(string(raw), "private-") || strings.Contains(string(raw), "forwarded_from") {
+				t.Fatal("forward metadata must never leave the database")
+			}
+			check := func(message map[string]any) {
+				t.Helper()
+				marker, present := message["forwarded"]
+				if message["plainText"] != "@所有人" || present != forwarded || (present && marker != true) {
+					t.Fatalf("wanted original text and only an authoritative forwarded flag=%v, got marker=%v", forwarded, marker)
+				}
+			}
+			message, _ := payload["message"].(map[string]any)
+			check(message)
+			conversation, _ := payload["conversation"].(map[string]any)
+			window, _ := conversation["latestMessages"].([]any)
+			var latest map[string]any
+			for _, item := range window {
+				if m, ok := item.(map[string]any); ok && m["id"] == "msg-event-owner" {
+					latest = m
+				}
+			}
+			check(latest)
+		}
+	})
 }
 
 func seedUnreadProjectionData(t *testing.T, ctx context.Context, conn *pgx.Conn, now time.Time) {
@@ -184,7 +226,7 @@ func seedUnreadProjectionData(t *testing.T, ctx context.Context, conn *pgx.Conn,
 			id, space_id, conversation_id, author_id, author_kind, kind,
 			client_message_id, content_format, content_json, plain_text, created_at
 		) VALUES ($1, $2, $3, $4, 'human', 'user', $5, 'duallane.message+json;v=1', $6, $7, $8)
-	`, "msg-event-owner", DefaultSpaceID, conversationID, "usr_owner", "client-event-owner", content("owner"), "owner", now.Add(3*time.Second))
+	`, "msg-event-owner", DefaultSpaceID, conversationID, "usr_owner", "client-event-owner", content("@所有人"), "@所有人", now.Add(3*time.Second))
 	for _, event := range []struct {
 		id, targetID, payload string
 		seq                   int64
@@ -235,6 +277,9 @@ func replayConversationProjection(t *testing.T, ctx context.Context, service *Se
 
 func assertConversationReadState(t *testing.T, conversation map[string]any, wantUnread int64, wantMessageID, wantReadAt, wantSeq any) {
 	t.Helper()
+	if got := conversation["mentionCount"]; got != wantUnread {
+		t.Fatalf("the only unread message is a broadcast: mentionCount = %#v, want %d", got, wantUnread)
+	}
 	if got := conversation["unreadCount"]; got != wantUnread {
 		t.Fatalf("unreadCount = %#v, want %#v; conversation=%#v", got, wantUnread, conversation)
 	}
@@ -251,7 +296,7 @@ func assertConversationReadState(t *testing.T, conversation map[string]any, want
 
 func assertConversationReadParity(t *testing.T, snapshot, event map[string]any) {
 	t.Helper()
-	for _, key := range []string{"unreadCount", "lastReadMessageId", "lastReadAt", "lastReadSeq"} {
+	for _, key := range []string{"unreadCount", "mentionCount", "lastReadMessageId", "lastReadAt", "lastReadSeq"} {
 		if !reflect.DeepEqual(snapshot[key], event[key]) {
 			t.Fatalf("snapshot/event %s mismatch: snapshot=%#v event=%#v", key, snapshot[key], event[key])
 		}

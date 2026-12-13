@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	platformstorage "github.com/timestarry/duallane/apps/backend/internal/platform/storage"
 	"github.com/timestarry/duallane/apps/backend/internal/workspace/auth"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/botaccess"
+	"github.com/timestarry/duallane/apps/backend/internal/workspace/messages"
 )
 
 // PGRepository is the native PostgreSQL adapter for the Workspace files
@@ -138,18 +140,11 @@ func (r *PGRepository) ListUploadMaintenancePage(ctx context.Context, spaceID st
 	return listUploadMaintenancePage(ctx, r.pool, spaceID, before, after, limit, includeTerminal)
 }
 
-func (r *PGRepository) ConversationMemberActive(ctx context.Context, spaceID, conversationID, userID string) (bool, error) {
+func (r *PGRepository) ConversationAccess(ctx context.Context, spaceID, conversationID, userID string) (*ConversationAccess, error) {
 	if r == nil || r.pool == nil {
-		return false, internalError("check workspace conversation membership", errors.New("workspace postgres pool is required"))
+		return nil, internalError("check workspace conversation access", errors.New("workspace postgres pool is required"))
 	}
-	return conversationMemberActive(ctx, r.pool, spaceID, conversationID, userID)
-}
-
-func (r *PGRepository) ParticipantOnlyConversation(ctx context.Context, spaceID, conversationID string) (bool, error) {
-	if r == nil || r.pool == nil {
-		return false, internalError("check workspace conversation type", errors.New("workspace postgres pool is required"))
-	}
-	return participantOnlyConversation(ctx, r.pool, spaceID, conversationID)
+	return conversationAccess(ctx, r.pool, spaceID, conversationID, userID)
 }
 
 func (r *PGRepository) StorageObject(ctx context.Context, objectID string) (*StorageObjectRecord, error) {
@@ -217,12 +212,8 @@ func (t *pgTx) ListUploadMaintenancePage(ctx context.Context, spaceID string, be
 	return listUploadMaintenancePage(ctx, t.tx, spaceID, before, after, limit, includeTerminal)
 }
 
-func (t *pgTx) ConversationMemberActive(ctx context.Context, spaceID, conversationID, userID string) (bool, error) {
-	return conversationMemberActive(ctx, t.tx, spaceID, conversationID, userID)
-}
-
-func (t *pgTx) ParticipantOnlyConversation(ctx context.Context, spaceID, conversationID string) (bool, error) {
-	return participantOnlyConversation(ctx, t.tx, spaceID, conversationID)
+func (t *pgTx) ConversationAccess(ctx context.Context, spaceID, conversationID, userID string) (*ConversationAccess, error) {
+	return conversationAccess(ctx, t.tx, spaceID, conversationID, userID)
 }
 
 func (t *pgTx) StorageObject(ctx context.Context, objectID string) (*StorageObjectRecord, error) {
@@ -631,18 +622,14 @@ func listAttachments(ctx context.Context, queryer pgQueryer, query AttachmentLis
 		so.verified_at, so.deleted_at
 	FROM attachments a
 	INNER JOIN users u ON u.id = a.uploader_id
-	INNER JOIN space_members viewer_sm ON viewer_sm.space_id = a.space_id
-		AND viewer_sm.user_id = $2 AND viewer_sm.removed_at IS NULL
+	INNER JOIN space_members viewer ON viewer.space_id = a.space_id
+		AND viewer.user_id = $2 AND viewer.removed_at IS NULL AND viewer.role IN ('owner', 'admin', 'member')
 	LEFT JOIN user_remarks ur ON ur.owner_user_id = $2 AND ur.target_user_id = u.id
-	LEFT JOIN conversations c ON c.id = a.conversation_id
+	LEFT JOIN conversations c ON c.id = a.conversation_id AND c.space_id = a.space_id
 	LEFT JOIN workspace_storage_objects so ON so.id = a.storage_object_id AND so.deleted_at IS NULL
 	WHERE a.space_id = $1 AND a.status = 'available'
-		AND (a.visibility = 'space' OR a.uploader_id = $2 OR (a.visibility = 'conversation' AND EXISTS (
-			SELECT 1 FROM conversation_members cm
-			INNER JOIN conversations conversation ON conversation.id = cm.conversation_id
-			WHERE cm.conversation_id = a.conversation_id AND cm.user_id = $2
-				AND cm.removed_at IS NULL AND conversation.space_id = a.space_id
-		)))
+		AND (`+messages.VisibleMessageAttachmentSQL+`
+			OR (a.visibility = 'private_staging' AND a.uploader_id = viewer.user_id))
 	ORDER BY a.created_at DESC, a.id DESC
 	LIMIT $3`, query.SpaceID, query.ViewerID, limit)
 	if err != nil {
@@ -807,30 +794,23 @@ func listUploadMaintenancePage(ctx context.Context, queryer pgQueryer, spaceID s
 	return page, nil
 }
 
-func conversationMemberActive(ctx context.Context, queryer pgQueryer, spaceID, conversationID, userID string) (bool, error) {
-	var active bool
-	err := queryer.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1
+func conversationAccess(ctx context.Context, queryer pgQueryer, spaceID, conversationID, userID string) (*ConversationAccess, error) {
+	var access ConversationAccess
+	err := queryer.QueryRow(ctx, `SELECT cm.user_id IS NOT NULL, c.type = 'direct'
 		FROM conversations c
-		INNER JOIN conversation_members cm ON cm.conversation_id = c.id
-		INNER JOIN space_members sm ON sm.space_id = c.space_id AND sm.user_id = cm.user_id
-		WHERE c.id = $1 AND c.space_id = $2 AND cm.user_id = $3
-			AND cm.removed_at IS NULL AND sm.removed_at IS NULL
-	)`, conversationID, spaceID, userID).Scan(&active)
-	if err != nil {
-		return false, internalError("check workspace conversation membership", err)
+		JOIN space_members viewer ON viewer.space_id = c.space_id AND viewer.user_id = $3
+			AND viewer.removed_at IS NULL AND viewer.role IN ('owner', 'admin', 'member')
+		LEFT JOIN conversation_members cm ON cm.conversation_id = c.id
+			AND cm.user_id = viewer.user_id AND cm.removed_at IS NULL
+		WHERE c.id = $1 AND c.space_id = $2 AND `+botaccess.DirectConversationVisibleSQL,
+		conversationID, spaceID, userID).Scan(&access.Member, &access.ParticipantOnly)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	return active, nil
-}
-
-func participantOnlyConversation(ctx context.Context, queryer pgQueryer, spaceID, conversationID string) (bool, error) {
-	var participantOnly bool
-	err := queryer.QueryRow(ctx, `SELECT COALESCE((SELECT c.type = 'direct'
-		FROM conversations c WHERE c.id = $1 AND c.space_id = $2), false)`, conversationID, spaceID).Scan(&participantOnly)
 	if err != nil {
-		return false, internalError("check workspace conversation type", err)
+		return nil, internalError("check workspace conversation access", err)
 	}
-	return participantOnly, nil
+	return &access, nil
 }
 
 func loadStorageObject(ctx context.Context, queryer pgQueryer, objectID string, includeDeleted bool) (*StorageObjectRecord, error) {

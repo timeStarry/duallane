@@ -17,6 +17,14 @@ type AttachmentListQuery struct {
 	Limit          int
 }
 
+// ConversationAccess is only returned for an active space member who passes
+// the conversation's current Bot policy. Ownership and moderation exceptions
+// apply to conversation membership, never to that policy.
+type ConversationAccess struct {
+	Member          bool
+	ParticipantOnly bool
+}
+
 // ReadRepository is the narrow persistence seam for file authorization,
 // metadata, quota, transfer, and object-reference reads. Resource checks are
 // repeated by the service inside mutation transactions.
@@ -29,8 +37,7 @@ type ReadRepository interface {
 	GetUploadPart(ctx context.Context, uploadID string, partNumber int) (*UploadPartRecord, error)
 	UsedTransferBytes(ctx context.Context, spaceID, userID string, since time.Time) (int64, error)
 	ListStaleUploads(ctx context.Context, spaceID string, before time.Time) ([]StaleUploadRecord, error)
-	ConversationMemberActive(ctx context.Context, spaceID, conversationID, userID string) (bool, error)
-	ParticipantOnlyConversation(ctx context.Context, spaceID, conversationID string) (bool, error)
+	ConversationAccess(ctx context.Context, spaceID, conversationID, userID string) (*ConversationAccess, error)
 	StorageObject(ctx context.Context, objectID string) (*StorageObjectRecord, error)
 	StorageObjectReferenceCount(ctx context.Context, objectID string) (int64, error)
 }
